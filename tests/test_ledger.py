@@ -2901,3 +2901,107 @@ def test_should_fix_all_six_improvements(tmp_path: Path):
         main, ["ledger", "check", "--db", str(priv_db)]
     )
     assert "\x1b[" not in res_check_cli.output
+
+
+def test_opencollective_v2_multi_row_expense_empty_alloc_and_multiline_bc(
+    tmp_path: Path,
+):
+    """OC v2 Transactions CSV uses shortId/id ahead of many-to-one expenseId,
+    parses default datetime & expenseTags, emptied allocations clear scenario,
+    and multi-line exclusion reasons don't break Beancount comments."""
+    conn = _seed_core_ledger(tmp_path)
+    try:
+        oc_v2 = tmp_path / "oc_v2.csv"
+        oc_v2.write_text(
+            "datetime,shortId,expenseId,type,kind,oppositeAccountName,"
+            "description,netAmount,currency,expenseTags\n"
+            "2026-03-10T14:22:00Z,abc111,9901,DEBIT,EXPENSE,Travel Vendor,"
+            'Flight booking,-600.00,USD,"travel,conference"\n'
+            "2026-03-12T09:00:00Z,abc112,9901,CREDIT,EXPENSE,Travel Vendor,"
+            "Partial flight refund,100.00,USD,travel\n"
+            "2026-03-12T09:05:00Z,abc113,9901,DEBIT,PAYMENT_PROCESSOR_FEE,"
+            "Stripe,Processor fee,-5.00,USD,fees\n",
+            encoding="utf-8",
+        )
+        tie = import_transactions_csv(
+            conn,
+            oc_v2,
+            preset="opencollective",
+            source_name="oc_v2",
+            fund="main",
+            expected_total=Decimal("505.00"),
+        )
+        assert tie.status == "OK"
+        assert tie.row_count == 3
+        rows = {
+            r["tx_id"]: r
+            for r in conn.execute(
+                "SELECT tx_id, service_date, paid_date, cost_cents, account "
+                "FROM transactions WHERE source = 'oc_v2'"
+            ).fetchall()
+        }
+        assert set(rows) == {"OC-abc111", "OC-abc112", "OC-abc113"}
+        assert rows["OC-abc111"]["service_date"] == "2026-03-10"
+        assert rows["OC-abc111"]["cost_cents"] == 60000
+        assert rows["OC-abc111"]["account"] == "travel"
+        assert rows["OC-abc112"]["cost_cents"] == -10000
+        assert rows["OC-abc113"]["cost_cents"] == 500
+
+        # Allocate, check passes window compliance, then clear with empty list
+        alloc_yml = tmp_path / "oc_alloc.yaml"
+        alloc_yml.write_text(
+            yaml.safe_dump(
+                {
+                    "scenario": "default",
+                    "allocations": [
+                        {
+                            "tx_id": "OC-abc111",
+                            "grant_id": "grant-alpha",
+                            "budget_line": "Equipment",
+                            "amount": "600.00",
+                        },
+                        {
+                            "tx_id": "OC-abc112",
+                            "grant_id": "grant-alpha",
+                            "budget_line": "Equipment",
+                            "amount": "-100.00",
+                        },
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        import_allocations(conn, alloc_yml)
+        assert check_ledger(conn).errors == 0
+
+        # Multi-line exclusion reason must stay on one Beancount comment line
+        import_exclusions(
+            conn,
+            [
+                {
+                    "tx_id": "OC-abc113",
+                    "duplicate_of": "OC-abc111",
+                    "reason": "Fee already covered\nby host invoice",
+                }
+            ],
+        )
+        bc = export_beancount(conn, tmp_path / "v2.beancount", "default")
+        text = bc.read_text(encoding="utf-8")
+        assert "\nby host invoice" not in text
+        assert "Fee already covered by host invoice" in text
+
+        # Re-importing an emptied allocations list clears default scenario
+        cleared_yml = tmp_path / "cleared.yaml"
+        cleared_yml.write_text(
+            yaml.safe_dump({"scenario": "default", "allocations": []}),
+            encoding="utf-8",
+        )
+        import_allocations(conn, cleared_yml)
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM allocations WHERE scenario = 'default'"
+            ).fetchone()[0]
+            == 0
+        )
+    finally:
+        conn.close()

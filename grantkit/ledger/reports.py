@@ -884,13 +884,18 @@ def export_beancount(
         if tx_id in excl_map:
             erow = excl_map[tx_id]
             dup_str = (
-                f" duplicate_of={erow['duplicate_of']}"
+                f" duplicate_of={_bc_escape(str(erow['duplicate_of']))}"
                 if erow["duplicate_of"]
                 else ""
             )
-            reason_str = f" reason={erow['reason']}" if erow["reason"] else ""
+            reason_str = (
+                f" reason={_bc_escape(str(erow['reason']))}"
+                if erow["reason"]
+                else ""
+            )
             excluded_comments.append(
-                f"; Excluded duplicate tx {tx_id}{dup_str}{reason_str}"
+                f"; Excluded duplicate tx {_bc_escape(tx_id)}"
+                f"{dup_str}{reason_str}"
             )
             continue
 
@@ -1031,7 +1036,7 @@ def export_beancount(
     header_lines = [
         f'option "title" "{_bc_escape(title)}"',
         f'option "operating_currency" "{operating_currency}"',
-        f"; Scenario: {scenario}",
+        f"; Scenario: {_bc_escape(scenario)}",
         "",
     ]
     open_lines = [f"{open_date} open {acct}" for acct in sorted(accounts_used)]

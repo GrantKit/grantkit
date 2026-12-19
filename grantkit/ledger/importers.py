@@ -887,11 +887,15 @@ def _parse_opencollective_rows(
             continue
         raw_id = _pick(
             row,
-            "expense id",
-            "expenseid",
             "transaction id",
             "transactionid",
             "id",
+            "shortid",
+            "short id",
+            "legacyid",
+            "legacy id",
+            "expense id",
+            "expenseid",
         )
         if raw_id:
             tx_id = (
@@ -909,6 +913,7 @@ def _parse_opencollective_rows(
                 row,
                 "effective date",
                 "effectivedate",
+                "datetime",
                 "date",
                 "createdat",
                 "created at",
@@ -968,7 +973,7 @@ def _parse_opencollective_rows(
             tx_type = explicit_tx_type or "expense"
 
         status = (_pick(row, "status") or "PAID").upper()
-        tags = _pick(row, "tags")
+        tags = _pick(row, "tags", "expensetags", "expense tags")
         account = tags.split(",")[0].strip() if tags else "OpenCollective"
         currency = (_pick(row, "currency") or "USD").upper()
         meta: dict[str, Any] = {}
@@ -1504,6 +1509,8 @@ def import_allocations_data(
         explicit_auto.setdefault(default_scenario, set()).update(
             str(g).strip() for g in auto_indirect_grants if str(g).strip()
         )
+        touched_scenarios.add(default_scenario)
+    if replace and not entries:
         touched_scenarios.add(default_scenario)
 
     for idx, entry in enumerate(entries):
