@@ -1661,3 +1661,105 @@ def test_validation_errors_clean(tmp_path: Path):
             person_effort_matrix(conn, start_month="2026/01")
     finally:
         conn.close()
+
+
+def test_minimal_legacy_schema_payroll_variants_and_exact_tie(tmp_path: Path):
+    """Minimal DBs (no currency/indirect_base/pre_award_days, payroll_w2,
+    EXACT_TIE status) still run check, status, grant, fte, and beancount."""
+    db_path = tmp_path / "minimal.db"
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE grants (
+                grant_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                funder TEXT NOT NULL,
+                fund TEXT NOT NULL,
+                start_date TEXT NOT NULL,
+                end_date TEXT NOT NULL,
+                award_cents INTEGER NOT NULL,
+                indirect_rate_bps INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL
+            );
+            CREATE TABLE transactions (
+                tx_id TEXT PRIMARY KEY,
+                source TEXT NOT NULL,
+                fund TEXT NOT NULL,
+                period TEXT NOT NULL,
+                service_date TEXT NOT NULL,
+                service_month TEXT NOT NULL,
+                paid_date TEXT NOT NULL,
+                status TEXT NOT NULL,
+                tx_type TEXT NOT NULL,
+                qb_account TEXT NOT NULL,
+                payee TEXT NOT NULL,
+                description TEXT NOT NULL,
+                cost_cents INTEGER NOT NULL,
+                is_direct_cash INTEGER NOT NULL DEFAULT 1
+            );
+            CREATE TABLE allocations (
+                alloc_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tx_id TEXT NOT NULL,
+                grant_id TEXT NOT NULL,
+                scenario TEXT NOT NULL,
+                budget_line TEXT NOT NULL,
+                amount_cents INTEGER NOT NULL,
+                tier TEXT NOT NULL,
+                rule_cite TEXT NOT NULL,
+                note TEXT NOT NULL
+            );
+            CREATE TABLE source_tieouts (
+                source_name TEXT PRIMARY KEY,
+                expected_cents INTEGER NOT NULL,
+                ingested_cents INTEGER NOT NULL,
+                diff_cents INTEGER NOT NULL,
+                row_count INTEGER NOT NULL,
+                status TEXT NOT NULL
+            );
+            """
+        )
+        conn.execute(
+            "INSERT INTO grants VALUES "
+            "('g-min','Minimal Grant','Funder','main','2026-01-01',"
+            "'2026-12-31',2000000,1000,'active')"
+        )
+        conn.execute(
+            "INSERT INTO transactions VALUES "
+            "('P1','payroll.csv','main','2026-Q1','2026-01-31','2026-01',"
+            "'2026-01-31','PAID','payroll_w2','Payroll','Ada Lovelace',"
+            "'Jan salary',1000000,1),"
+            "('P2','payroll.csv','main','2026-Q1','2026-01-31','2026-01',"
+            "'2026-01-31','PAID','payroll_admin','Payroll Fee','Payroll Co',"
+            "'Admin fee',5000,1)"
+        )
+        conn.execute(
+            "INSERT INTO allocations "
+            "(tx_id,grant_id,scenario,budget_line,amount_cents,tier,"
+            "rule_cite,note) VALUES "
+            "('P1','g-min','s1','Personnel',500000,'direct','','')"
+        )
+        conn.execute(
+            "INSERT INTO source_tieouts VALUES "
+            "('payroll.csv',1005000,1005000,0,2,'EXACT_TIE')"
+        )
+        conn.commit()
+
+        result = check_ledger(conn, scenario="s1")
+        assert result.passed
+        assert not result.errors
+        assert len(grant_burn_report(conn, scenario="s1")) == 1
+        summary = grant_category_summary(conn, "g-min", scenario="s1")
+        assert summary["currency"] == "USD"
+        assert summary["direct_cents"] == 500000
+
+        fte = person_effort_matrix(conn, scenario="s1")
+        assert len(fte) == 1
+        assert fte[0]["payee"] == "Ada Lovelace"
+        assert fte[0]["allocated_pct"] == pytest.approx(50.0, abs=0.01)
+
+        bc_path = export_beancount(conn, tmp_path / "min.beancount", "s1")
+        assert bc_path.exists()
+    finally:
+        conn.close()

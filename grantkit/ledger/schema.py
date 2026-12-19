@@ -322,7 +322,7 @@ WITH payroll_runs AS (
         service_month,
         SUM(cost_cents) AS payroll_cents
     FROM transactions
-    WHERE tx_type = 'payroll'
+    WHERE lower(tx_type) IN ('payroll', 'payroll_w2', 'payroll_1099')
       AND cost_cents > 0
       AND payee != ''
       AND service_month != ''
@@ -340,7 +340,7 @@ alloc_runs AS (
         SUM(a.amount_cents) AS allocated_cents
     FROM allocations a
     JOIN transactions t ON t.tx_id = a.tx_id
-    WHERE t.tx_type = 'payroll'
+    WHERE lower(t.tx_type) IN ('payroll', 'payroll_w2', 'payroll_1099')
       AND t.cost_cents > 0
       AND t.tx_id NOT IN (SELECT tx_id FROM excluded_transactions)
     GROUP BY t.payee, t.service_month, a.scenario

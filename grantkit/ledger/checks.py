@@ -158,7 +158,12 @@ def _check_source_tieouts(conn: sqlite3.Connection) -> list[CheckItem]:
     for row in rows:
         diff = int(row["diff_cents"])
         status = str(row["status"])
-        if diff != 0 or status.upper() != "OK":
+        if diff != 0 or status.upper() in {
+            "MISMATCH",
+            "ERROR",
+            "FAIL",
+            "FAILED",
+        }:
             errors.append(
                 CheckItem(
                     level="error",
@@ -193,6 +198,11 @@ def _check_no_overallocated_tx(
         scen_filter = "AND a.scenario = ?"
         params.append(scenario)
 
+    cur_expr = (
+        "t.currency"
+        if has_column(conn, "transactions", "currency")
+        else "'USD' AS currency"
+    )
     rows = conn.execute(
         f"""
         SELECT
@@ -202,7 +212,7 @@ def _check_no_overallocated_tx(
             t.service_date,
             t.cost_cents,
             t.is_direct_cash,
-            t.currency,
+            {cur_expr},
             SUM(a.amount_cents) AS allocated_cents
         FROM allocations a
         JOIN transactions t ON t.tx_id = a.tx_id
@@ -331,7 +341,7 @@ def _check_person_month_cap(
         f"""
         SELECT payee, service_month, SUM(cost_cents) AS payroll_cents
         FROM transactions
-        WHERE tx_type = 'payroll'
+        WHERE lower(tx_type) IN ('payroll', 'payroll_w2', 'payroll_1099')
           AND cost_cents > 0
           AND payee != ''
           AND service_month != ''
@@ -357,7 +367,7 @@ def _check_person_month_cap(
             FROM allocations a
             JOIN transactions t ON t.tx_id = a.tx_id
             WHERE a.scenario = ?
-              AND t.tx_type = 'payroll'
+              AND lower(t.tx_type) IN ('payroll', 'payroll_w2', 'payroll_1099')
               AND t.cost_cents > 0
               AND t.payee != ''
               AND t.service_month != ''
@@ -424,8 +434,13 @@ def _check_grant_award_cap(
         if not scenarios:
             scenarios = ["default"]
 
+    g_cur_expr = (
+        "currency"
+        if has_column(conn, "grants", "currency")
+        else "'USD' AS currency"
+    )
     grants = conn.execute(
-        "SELECT grant_id, name, award_cents, currency FROM grants "
+        f"SELECT grant_id, name, award_cents, {g_cur_expr} FROM grants "
         "ORDER BY grant_id"
     ).fetchall()
 
@@ -494,9 +509,19 @@ def _check_indirect_cap(
         if not scenarios:
             scenarios = ["default"]
 
+    g_base_expr = (
+        "indirect_base"
+        if has_column(conn, "grants", "indirect_base")
+        else "'mtdc' AS indirect_base"
+    )
+    g_cur_expr = (
+        "currency"
+        if has_column(conn, "grants", "currency")
+        else "'USD' AS currency"
+    )
     grants = conn.execute(
-        """
-        SELECT grant_id, name, indirect_rate_bps, indirect_base, currency
+        f"""
+        SELECT grant_id, name, indirect_rate_bps, {g_base_expr}, {g_cur_expr}
         FROM grants
         ORDER BY grant_id
         """
@@ -578,6 +603,8 @@ def _check_window_compliance(
 ) -> list[CheckItem]:
     has_liq = has_column(conn, "grants", "liquidation_days")
     liq_expr = "g.liquidation_days" if has_liq else "0 AS liquidation_days"
+    has_pre = has_column(conn, "grants", "pre_award_days")
+    pre_expr = "g.pre_award_days" if has_pre else "0 AS pre_award_days"
 
     params: list[object] = []
     scen_filter = ""
@@ -599,7 +626,7 @@ def _check_window_compliance(
             t.is_direct_cash,
             g.start_date,
             g.end_date,
-            g.pre_award_days,
+            {pre_expr},
             {liq_expr}
         FROM allocations a
         JOIN transactions t ON t.tx_id = a.tx_id
@@ -702,9 +729,14 @@ def _check_cross_source_duplicates(
         else 0
     )
 
+    tx_cur_expr = (
+        "currency"
+        if has_column(conn, "transactions", "currency")
+        else "'USD' AS currency"
+    )
     rows = conn.execute(
         f"""
-        SELECT tx_id, source, payee, paid_date, cost_cents, currency
+        SELECT tx_id, source, payee, paid_date, cost_cents, {tx_cur_expr}
         FROM transactions
         WHERE is_direct_cash = 1
           AND cost_cents > 0
@@ -784,6 +816,11 @@ def _check_unpaid_allocations(
         scen_filter = "AND a.scenario = ?"
         params.append(scenario)
 
+    t_cur_expr = (
+        "t.currency"
+        if has_column(conn, "transactions", "currency")
+        else "'USD' AS currency"
+    )
     rows = conn.execute(
         f"""
         SELECT
@@ -792,7 +829,7 @@ def _check_unpaid_allocations(
             t.payee,
             t.service_date,
             t.status,
-            t.currency,
+            {t_cur_expr},
             SUM(a.amount_cents) AS allocated_cents
         FROM allocations a
         JOIN transactions t ON t.tx_id = a.tx_id

@@ -70,11 +70,21 @@ def grant_burn_report(
     conn: sqlite3.Connection, scenario: str = "default"
 ) -> list[dict[str, Any]]:
     """Return grant-level burn status for ``scenario``."""
+    g_base_expr = (
+        "indirect_base"
+        if has_column(conn, "grants", "indirect_base")
+        else "'mtdc' AS indirect_base"
+    )
+    g_cur_expr = (
+        "currency"
+        if has_column(conn, "grants", "currency")
+        else "'USD' AS currency"
+    )
     grants = conn.execute(
-        """
+        f"""
         SELECT grant_id, name, funder, fund, start_date, end_date,
-               award_cents, indirect_rate_bps, indirect_base,
-               status, currency
+               award_cents, indirect_rate_bps, {g_base_expr},
+               status, {g_cur_expr}
         FROM grants
         ORDER BY grant_id
         """
@@ -358,6 +368,15 @@ def grant_category_summary(
     total_allocated_cents = direct_cents + indirect_cents
     remaining_cents = award_cents - total_allocated_cents
 
+    grant_keys = set(grant.keys())
+    grant_cur = (
+        str(grant["currency"] or "USD") if "currency" in grant_keys else "USD"
+    )
+    grant_base = (
+        str(grant["indirect_base"] or "mtdc")
+        if "indirect_base" in grant_keys
+        else "mtdc"
+    )
     return {
         "grant_id": str(grant["grant_id"]),
         "name": str(grant["name"]),
@@ -365,9 +384,9 @@ def grant_category_summary(
         "scenario": scenario,
         "start_date": str(grant["start_date"]),
         "end_date": str(grant["end_date"]),
-        "currency": str(grant["currency"] or "USD"),
+        "currency": grant_cur,
         "indirect_rate_bps": int(grant["indirect_rate_bps"] or 0),
-        "indirect_base": str(grant["indirect_base"] or "mtdc"),
+        "indirect_base": grant_base,
         "has_budget_lines": has_budget_lines,
         "award_cents": award_cents,
         "direct_cents": direct_cents,
@@ -419,7 +438,7 @@ def person_effort_matrix(
         f"""
         SELECT payee, service_month, SUM(cost_cents) AS payroll_cents
         FROM transactions
-        WHERE tx_type = 'payroll'
+        WHERE lower(tx_type) IN ('payroll', 'payroll_w2', 'payroll_1099')
           AND cost_cents > 0
           AND payee != ''
           AND service_month != ''
@@ -453,7 +472,7 @@ def person_effort_matrix(
         FROM allocations a
         JOIN transactions t ON t.tx_id = a.tx_id
         WHERE a.scenario = ?
-          AND t.tx_type = 'payroll'
+          AND lower(t.tx_type) IN ('payroll', 'payroll_w2', 'payroll_1099')
           AND t.cost_cents > 0
           AND t.payee != ''
           AND t.service_month != ''
@@ -722,11 +741,16 @@ def export_beancount(
         ).fetchall():
             excl_map[str(row["tx_id"])] = row
 
+    tx_cur_expr = (
+        "currency"
+        if has_column(conn, "transactions", "currency")
+        else "'USD' AS currency"
+    )
     tx_rows = conn.execute(
         f"""
         SELECT tx_id, source, fund, period, service_date, paid_date,
                status, tx_type, {account_col} AS account, payee,
-               description, cost_cents, is_direct_cash, currency
+               description, cost_cents, is_direct_cash, {tx_cur_expr}
         FROM transactions
         ORDER BY service_date, tx_id
         """
