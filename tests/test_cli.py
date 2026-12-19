@@ -13,7 +13,7 @@ def _init(runner, path, funder="nuffield-rda"):
     return runner.invoke(main, ["init", "--funder", funder, str(path)])
 
 
-def test_six_verbs_registered():
+def test_seven_verbs_registered():
     assert set(main.commands) == {
         "init",
         "check",
@@ -21,6 +21,7 @@ def test_six_verbs_registered():
         "review",
         "status",
         "budget",
+        "ledger",
     }
 
 

@@ -1,6 +1,6 @@
 """GrantKit command-line interface.
 
-Six verbs, one engine:
+Seven verbs, one engine:
 
 * ``grantkit init``   — scaffold a grant project (optionally from a funder pack)
 * ``grantkit check``  — lint the proposal (the linter)
@@ -8,6 +8,7 @@ Six verbs, one engine:
 * ``grantkit review`` — emit a review packet for an AI agent
 * ``grantkit status`` — completion, word counts, deadline countdown
 * ``grantkit budget`` — compile a portfolio selection into a budget
+* ``grantkit ledger`` — post-award grant accounting, invariants, and reports
 
 The engine is stateless and local-first: it reads files, writes files, and
 makes no network or AI calls (except opt-in link checking under
@@ -33,6 +34,7 @@ from .core.project import GrantProject, GrantProjectError
 from .core.review import build_review
 from .core.scaffold import ScaffoldError, init_project
 from .core.status import build_status, days_until_deadline, write_status
+from .ledger.cli import ledger_group
 from .menu import (
     compile_combined,
     run_combined_gates,
@@ -828,6 +830,9 @@ def _resolve_selection(
         )
         raise SystemExit(2)
     return cast(Selection, selection)
+
+
+main.add_command(ledger_group, name="ledger")
 
 
 if __name__ == "__main__":  # pragma: no cover

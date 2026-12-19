@@ -19,6 +19,7 @@ project:
         - file: cli/overview.md
         - file: cli/check.md
         - file: cli/build.md
+        - file: cli/ledger.md
     - file: packs.md
     - file: budget-model.md
     - file: rates-contract.md

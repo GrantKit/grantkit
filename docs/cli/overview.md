@@ -1,8 +1,9 @@
 # CLI overview
 
-GrantKit has exactly six verbs. Each takes an optional path — the grant
-directory (a folder containing `grant.yaml`), or for `budget` a
-portfolio directory — defaulting to the current directory.
+GrantKit has seven verbs. Proposal verbs take an optional path — the grant
+directory (a folder containing `grant.yaml`), or for `budget` a portfolio
+directory — defaulting to the current directory. `ledger` operates on a
+declarative `ledger.yaml` or SQLite ledger database (`ledger.db`).
 
 ```bash
 grantkit COMMAND [OPTIONS] [PATH]
@@ -16,6 +17,7 @@ grantkit COMMAND [OPTIONS] [PATH]
 | [`review`](#review) | Emit a review packet for an AI agent (no AI calls). |
 | [`status`](#status) | Completion %, per-section word counts, deadline countdown. |
 | [`budget`](#budget) | Compile a budget from a menu + rates + a selection. |
+| [`ledger`](ledger.md) | Post-award grant accounting, 2 CFR 200 invariants, reports, and Beancount export. |
 
 ## init
 
@@ -88,6 +90,18 @@ It stacks per-funder item and org-base shares, shows the unclaimed core-ops
 gap, counts a shared org-base roster once, and runs C2 as though every chosen
 package were live. It requires structured JSON and/or a Markdown output file;
 single-selection output is unchanged.
+
+## ledger
+
+Post-award grant accounting and allocation auditing. See [ledger](ledger.md).
+
+```bash
+grantkit ledger build ledger.yaml --private
+grantkit ledger check [--db DB] [--scenario SCENARIO] [--json] [--strict]
+grantkit ledger status [--db DB] [--scenario SCENARIO] [--json]
+grantkit ledger grant GRANT_ID [--db DB] [--scenario SCENARIO] [--json]
+grantkit ledger diff SCENARIO_A SCENARIO_B [--db DB] [--json]
+```
 
 ## Exit codes
 

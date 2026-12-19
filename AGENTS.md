@@ -17,7 +17,7 @@ default (URL liveness and BLS/GSA lookups are opt-in and gated on flags/keys).
 ```
 grantkit/
 ├── __init__.py        # package init, version, top-level exports
-├── cli.py             # Click CLI — exactly six verbs
+├── cli.py             # Click CLI — seven verbs
 ├── mcp_server.py      # FastMCP server (grantkit-mcp)
 ├── core/
 │   ├── project.py     # GrantProject — reads grant.yaml + responses
@@ -35,6 +35,13 @@ grantkit/
 ├── menu/              # budget model: menu/rates/selection schemas,
 │   │                  # portfolio loader, compile engine, gates, render
 │   └── schema.py      # validate_menu/validate_rates/validate_selection
+├── ledger/            # post-award grant accounting ledger (SQLite, CSV
+│   │                  # importers, 2 CFR 200 invariants, reports, Beancount)
+│   ├── schema.py      # exact integer-cent money + SQLite DDL & views
+│   ├── importers.py   # grants/CSV presets/allocations/dedup/ledger.yaml
+│   ├── checks.py      # CheckResult invariants (tie-out, effort, MTDC, etc.)
+│   ├── reports.py     # burn, unassigned, sanitized grant, FTE, diff, Beancount
+│   └── cli.py         # `grantkit ledger` subcommands
 ├── templates/         # Jinja templates (budget narrative skeleton)
 ├── budget/            # budget.yaml arithmetic, GSA per-diem, BLS OEWS
 ├── references/        # BibTeX + citation extraction
@@ -42,10 +49,11 @@ grantkit/
 └── utils/             # shared helpers
 ```
 
-The six verbs are `init`, `check`, `build`, `review`, `status`, `budget`.
-Do not add top-level verbs without discussion — the surface is
-deliberately small. (`budget`, the sixth, was agreed with the maintainer
-on 2026-08-14 before being added.)
+The seven verbs are `init`, `check`, `build`, `review`, `status`, `budget`,
+`ledger`. Do not add top-level verbs without discussion — the surface is
+deliberately small. (`budget`, the sixth, was agreed with the maintainer on
+2026-08-14; `ledger`, the seventh, was agreed with the maintainer on
+2026-12-19.)
 
 ## Build, test, and development commands
 
@@ -91,6 +99,18 @@ Push / PR runs (`.github/workflows/ci.yml`): `ruff check .`,
 - Money is floats internally; rendering rounds (half up). Gates return
   `CheckItem`s; economic sanity checks are advisory warnings, never
   invented funder rules.
+
+## Grant ledger
+
+- The post-award ledger lives in `grantkit/ledger/`; user docs in
+  `docs/cli/ledger.md`.
+- Engine/data boundary: grantkit ships generic schemas, CSV presets,
+  invariants, reports, and synthetic test fixtures only. Real org ledgers,
+  payroll exports, and accounting files live in private repos — never in
+  this public repo.
+- Money in `grantkit/ledger/` is exact integer cents (`Decimal` parsing with
+  `ROUND_HALF_UP`), never floats. All invariants return `CheckItem` /
+  `CheckResult`.
 
 ## Commit & PR guidelines
 
