@@ -1747,8 +1747,8 @@ def test_minimal_legacy_schema_payroll_variants_and_exact_tie(tmp_path: Path):
         conn.commit()
 
         result = check_ledger(conn, scenario="s1")
-        assert result.passed
-        assert not result.errors
+        assert result.errors == 0
+        assert result.warnings == 0
         assert len(grant_burn_report(conn, scenario="s1")) == 1
         summary = grant_category_summary(conn, "g-min", scenario="s1")
         assert summary["currency"] == "USD"
@@ -1757,7 +1757,7 @@ def test_minimal_legacy_schema_payroll_variants_and_exact_tie(tmp_path: Path):
         fte = person_effort_matrix(conn, scenario="s1")
         assert len(fte) == 1
         assert fte[0]["payee"] == "Ada Lovelace"
-        assert fte[0]["allocated_pct"] == pytest.approx(50.0, abs=0.01)
+        assert fte[0]["total_allocated_pct"] == pytest.approx(50.0, abs=0.01)
 
         bc_path = export_beancount(conn, tmp_path / "min.beancount", "s1")
         assert bc_path.exists()
