@@ -30,7 +30,7 @@ grantkit check                         # lint against funder rules
 grantkit build --format pdf --share    # compile + shareable review page
 ```
 
-## The six verbs
+## The seven verbs
 
 | Verb | What it does |
 |------|--------------|
@@ -40,6 +40,7 @@ grantkit build --format pdf --share    # compile + shareable review page
 | `review` | Emit a review packet for an AI agent (no AI calls). |
 | `status` | Completion %, per-section word counts, deadline countdown. |
 | `budget` | Compile a budget from a priced work-item menu + rates + a selection. |
+| `ledger` | Post-award grant accounting, allocation invariants, reports, and Beancount export. |
 
 For NSF projects, `build --format pdf` produces a combined internal review
 copy, not a Research.gov upload. Required sections must be uploaded or entered

@@ -51,7 +51,7 @@ grantkit check
 grantkit build --format pdf --share
 ```
 
-## The six verbs
+## The seven verbs
 
 | Verb | What it does |
 |------|--------------|
@@ -61,9 +61,11 @@ grantkit build --format pdf --share
 | `grantkit review [--pack]` | Emit a structured review packet for an AI agent (no AI calls). |
 | `grantkit status [--json]` | Completion %, per-section word counts, deadline countdown. |
 | `grantkit budget [--selection ID] [--check]` | Compile a budget from a priced work-item menu + rates + a selection. |
+| `grantkit ledger <subcommand>` | Post-award grant accounting: import CSVs, audit 2 CFR 200 invariants, report burn/FTE/diffs, and export Beancount. |
 
 Every verb takes an optional path (default `.`) — the grant directory,
-or for `budget` a portfolio directory.
+for `budget` a portfolio directory, or for `ledger` a `ledger.yaml` /
+SQLite database path.
 
 For NSF projects, `build --format pdf` creates a combined, visibly labelled
 review copy. It is not an NSF submission artifact: upload or enter every
@@ -134,6 +136,23 @@ live or awarded proposals sell the same item past 100%, and fee-inclusive blocks
 are never double-charged overhead. A grant project can bind one
 selection via `budget_model:` in `grant.yaml`, which folds the gates
 into `grantkit check`. See [docs/budget-model.md](docs/budget-model.md).
+
+## Grant ledger
+
+After an award lands, track actual spend, enforce allocation invariants,
+and produce funder-safe reports with `grantkit ledger`:
+
+```bash
+grantkit ledger build ledger.yaml --private   # compile CSVs + grants + allocations into SQLite
+grantkit ledger check --db ledger.db          # source tie-outs, 100% effort cap, MTDC indirect cap, dedup
+grantkit ledger grant grant-alpha             # sanitized Budget vs Actual summary (no staff names)
+grantkit ledger diff baseline revised         # exact dollar & % deltas across scenarios
+grantkit ledger export-beancount ledger.beancount
+```
+
+All arithmetic uses exact integer cents with zero external runtime
+dependencies beyond GrantKit's core package. See
+[docs/cli/ledger.md](docs/cli/ledger.md).
 
 ## CI for grants
 
