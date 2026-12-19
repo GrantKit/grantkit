@@ -80,15 +80,13 @@ def grant_burn_report(
         if has_column(conn, "grants", "currency")
         else "'USD' AS currency"
     )
-    grants = conn.execute(
-        f"""
+    grants = conn.execute(f"""
         SELECT grant_id, name, funder, fund, start_date, end_date,
                award_cents, indirect_rate_bps, {g_base_expr},
                status, {g_cur_expr}
         FROM grants
         ORDER BY grant_id
-        """
-    ).fetchall()
+        """).fetchall()
 
     ind_rows = conn.execute(
         """
@@ -746,15 +744,13 @@ def export_beancount(
         if has_column(conn, "transactions", "currency")
         else "'USD' AS currency"
     )
-    tx_rows = conn.execute(
-        f"""
+    tx_rows = conn.execute(f"""
         SELECT tx_id, source, fund, period, service_date, paid_date,
                status, tx_type, {account_col} AS account, payee,
                description, cost_cents, is_direct_cash, {tx_cur_expr}
         FROM transactions
         ORDER BY service_date, tx_id
-        """
-    ).fetchall()
+        """).fetchall()
 
     alloc_rows = conn.execute(
         """

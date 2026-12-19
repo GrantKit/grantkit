@@ -126,8 +126,7 @@ def test_legacy_qb_account_schema_supported(tmp_path: Path):
     db_path = tmp_path / "legacy.db"
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
-    conn.executescript(
-        """
+    conn.executescript("""
         CREATE TABLE grants (
             grant_id TEXT PRIMARY KEY,
             name TEXT NOT NULL,
@@ -191,8 +190,7 @@ def test_legacy_qb_account_schema_supported(tmp_path: Path):
         INSERT INTO allocations (tx_id, grant_id, scenario, budget_line, amount_cents, tier)
         VALUES ('TX-1', 'grant-legacy', 'default', 'Cloud', 250000, 'direct');
         INSERT INTO source_tieouts VALUES ('legacy_qbo', 250000, 250000, 0, 1, 'OK');
-        """
-    )
+        """)
     conn.commit()
     try:
         res = check_ledger(conn)
@@ -1670,8 +1668,7 @@ def test_minimal_legacy_schema_payroll_variants_and_exact_tie(tmp_path: Path):
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     try:
-        conn.executescript(
-            """
+        conn.executescript("""
             CREATE TABLE grants (
                 grant_id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
@@ -1718,8 +1715,7 @@ def test_minimal_legacy_schema_payroll_variants_and_exact_tie(tmp_path: Path):
                 row_count INTEGER NOT NULL,
                 status TEXT NOT NULL
             );
-            """
-        )
+            """)
         conn.execute(
             "INSERT INTO grants VALUES "
             "('g-min','Minimal Grant','Funder','main','2026-01-01',"

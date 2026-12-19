@@ -146,14 +146,12 @@ def check_ledger(
 
 
 def _check_source_tieouts(conn: sqlite3.Connection) -> list[CheckItem]:
-    rows = conn.execute(
-        """
+    rows = conn.execute("""
         SELECT source_name, expected_cents, ingested_cents,
                diff_cents, row_count, status
         FROM source_tieouts
         ORDER BY source_name
-        """
-    ).fetchall()
+        """).fetchall()
     errors: list[CheckItem] = []
     for row in rows:
         diff = int(row["diff_cents"])
@@ -337,8 +335,7 @@ def _check_person_month_cap(
             ).fetchall()
         ]
 
-    payroll_rows = conn.execute(
-        f"""
+    payroll_rows = conn.execute(f"""
         SELECT payee, service_month, SUM(cost_cents) AS payroll_cents
         FROM transactions
         WHERE lower(tx_type) IN ('payroll', 'payroll_w2', 'payroll_1099')
@@ -348,8 +345,7 @@ def _check_person_month_cap(
           {exclude_clause}
         GROUP BY payee, service_month
         ORDER BY payee, service_month
-        """
-    ).fetchall()
+        """).fetchall()
     payroll_map = {
         (str(r["payee"]), str(r["service_month"])): int(r["payroll_cents"])
         for r in payroll_rows
@@ -519,13 +515,11 @@ def _check_indirect_cap(
         if has_column(conn, "grants", "currency")
         else "'USD' AS currency"
     )
-    grants = conn.execute(
-        f"""
+    grants = conn.execute(f"""
         SELECT grant_id, name, indirect_rate_bps, {g_base_expr}, {g_cur_expr}
         FROM grants
         ORDER BY grant_id
-        """
-    ).fetchall()
+        """).fetchall()
 
     errors: list[CheckItem] = []
     for scen in scenarios:
@@ -734,8 +728,7 @@ def _check_cross_source_duplicates(
         if has_column(conn, "transactions", "currency")
         else "'USD' AS currency"
     )
-    rows = conn.execute(
-        f"""
+    rows = conn.execute(f"""
         SELECT tx_id, source, payee, paid_date, cost_cents, {tx_cur_expr}
         FROM transactions
         WHERE is_direct_cash = 1
@@ -744,8 +737,7 @@ def _check_cross_source_duplicates(
           AND paid_date != ''
           {exclude_clause}
         ORDER BY paid_date, source, tx_id
-        """
-    ).fetchall()
+        """).fetchall()
 
     buckets: dict[tuple[str, int], list[tuple[sqlite3.Row, date]]] = (
         defaultdict(list)
@@ -881,8 +873,7 @@ def _check_budget_line_variance(
 ) -> list[CheckItem]:
     if not has_table(conn, "grant_budget_lines"):
         return []
-    declared = conn.execute(
-        """
+    declared = conn.execute("""
         SELECT
             gbl.grant_id,
             gbl.budget_line,
@@ -892,8 +883,7 @@ def _check_budget_line_variance(
         FROM grant_budget_lines gbl
         JOIN grants g ON g.grant_id = gbl.grant_id
         ORDER BY gbl.grant_id, gbl.budget_line
-        """
-    ).fetchall()
+        """).fetchall()
     if not declared:
         return []
 

@@ -1123,15 +1123,13 @@ def _apply_auto_indirect(
     """Generate/refresh indirect allocations for auto_indirect grants."""
     added = 0
     for scen in sorted(scenarios):
-        grant_rows = conn.execute(
-            """
+        grant_rows = conn.execute("""
             SELECT grant_id, name, funder, fund, start_date, end_date,
                    indirect_rate_bps, indirect_base, auto_indirect, currency
             FROM grants
             WHERE indirect_rate_bps > 0
             ORDER BY grant_id
-            """
-        ).fetchall()
+            """).fetchall()
         for grow in grant_rows:
             gid = str(grow["grant_id"])
             want_auto = int(
