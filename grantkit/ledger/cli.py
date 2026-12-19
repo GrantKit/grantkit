@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import json
 import sys
+from collections import defaultdict
 from decimal import Decimal
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import click
 from rich import box
@@ -54,8 +55,19 @@ DB_OPTION = click.option(
 
 
 def _cell(value: object, *, style: Optional[str] = None) -> Text:
-    text = str(value)
-    return Text(text, style=style) if style else Text(text)
+    """Build Rich text escaping C0/C1 control chars for hostile CSV inputs."""
+    safe = str(value).encode("utf-8", "backslashreplace").decode("utf-8")
+    escaped: list[str] = []
+    for char in safe:
+        codepoint = ord(char)
+        if char in "\n\t" or not (codepoint < 32 or 0x7F <= codepoint <= 0x9F):
+            escaped.append(char)
+        elif codepoint <= 0xFF:
+            escaped.append(f"\\x{codepoint:02x}")
+        else:  # pragma: no cover - C1 controls are all <= 0xff
+            escaped.append(f"\\u{codepoint:04x}")
+    payload = "".join(escaped)
+    return Text(payload, style=style) if style is not None else Text(payload)
 
 
 def _emit_json(payload: object) -> None:
@@ -112,8 +124,9 @@ def ledger_group() -> None:
     required=False,
 )
 @click.option(
-    "--private",
-    is_flag=True,
+    "--private/--no-private",
+    default=True,
+    show_default=True,
     help="Restrict database file permissions to 0600 (owner read/write only).",
 )
 def ledger_init(db_path: Path, private: bool) -> None:
@@ -147,9 +160,12 @@ def ledger_init(db_path: Path, private: bool) -> None:
     help="Override output SQLite database path.",
 )
 @click.option(
-    "--private",
-    is_flag=True,
-    help="Restrict the compiled database file to mode 0600.",
+    "--private/--no-private",
+    default=None,
+    help=(
+        "Restrict compiled DB to mode 0600 (default: ledger.yaml setting, "
+        "or private/0600 if unspecified)."
+    ),
 )
 @click.option("--json", "as_json", is_flag=True, help="Emit JSON output.")
 @click.option(
@@ -158,7 +174,7 @@ def ledger_init(db_path: Path, private: bool) -> None:
 def ledger_build(
     config_path: Path,
     output_db: Optional[Path],
-    private: bool,
+    private: Optional[bool],
     as_json: bool,
     strict: bool,
 ) -> None:
@@ -184,10 +200,18 @@ def ledger_build(
     "grants_yaml", type=click.Path(exists=True, dir_okay=False, path_type=Path)
 )
 @DB_OPTION
-def ledger_import_grants(grants_yaml: Path, db_path: Path) -> None:
+@click.option(
+    "--private/--no-private",
+    default=True,
+    show_default=True,
+    help="Restrict database file permissions to 0600 when creating/updating.",
+)
+def ledger_import_grants(
+    grants_yaml: Path, db_path: Path, private: bool
+) -> None:
     """Import or update grant definitions from a YAML file."""
     try:
-        conn = init_db(db_path)
+        conn = init_db(db_path, private=private)
         try:
             count = import_grants_yaml(conn, grants_yaml)
         finally:
@@ -238,6 +262,12 @@ def ledger_import_grants(grants_yaml: Path, db_path: Path) -> None:
     default=None,
     help="Expected total dollar amount for source tie-out reconciliation.",
 )
+@click.option(
+    "--private/--no-private",
+    default=True,
+    show_default=True,
+    help="Restrict database file permissions to 0600 when creating/updating.",
+)
 def ledger_import(
     csv_path: Path,
     preset: str,
@@ -246,6 +276,7 @@ def ledger_import(
     fund: str,
     period: str,
     expected_total: Optional[str],
+    private: bool,
 ) -> None:
     """Import transactions from a CSV export and record source tie-out."""
     try:
@@ -254,7 +285,7 @@ def ledger_import(
             expected_dec = Decimal(dollars_to_cents(expected_total)) / Decimal(
                 "100"
             )
-        conn = init_db(db_path)
+        conn = init_db(db_path, private=private)
         try:
             tieout = import_transactions_csv(
                 conn,
@@ -271,7 +302,12 @@ def ledger_import(
         _fail_usage(exc)
         return
 
-    style = "green" if tieout.status == "OK" else "red"
+    if tieout.status == "OK":
+        style = "green"
+    elif tieout.status == "UNVERIFIED":
+        style = "yellow"
+    else:
+        style = "red"
     sha_short = tieout.source_sha256[:12] if tieout.source_sha256 else "-"
     console.print(
         _cell(
@@ -284,6 +320,8 @@ def ledger_import(
             style=style,
         )
     )
+    if tieout.status == "MISMATCH":
+        raise SystemExit(1)
 
 
 @ledger_group.command("allocate")
@@ -297,22 +335,36 @@ def ledger_import(
     show_default=True,
     help="Default scenario name when entries omit scenario.",
 )
-def ledger_allocate(alloc_path: Path, db_path: Path, scenario: str) -> None:
+@click.option(
+    "--append",
+    is_flag=True,
+    help=(
+        "Append to existing allocations in the touched scenario(s) instead "
+        "of replacing them idempotently."
+    ),
+)
+def ledger_allocate(
+    alloc_path: Path, db_path: Path, scenario: str, append: bool
+) -> None:
     """Import grant allocations from a YAML or CSV file."""
     try:
         conn = open_db(db_path)
         try:
             count = import_allocations(
-                conn, alloc_path, default_scenario=scenario
+                conn,
+                alloc_path,
+                default_scenario=scenario,
+                replace=not append,
             )
         finally:
             conn.close()
     except (LedgerError, OSError) as exc:
         _fail_usage(exc)
         return
+    mode = "Appended" if append else "Imported"
     console.print(
         _cell(
-            f"Imported {count} allocation(s) from {alloc_path} into "
+            f"{mode} {count} allocation(s) from {alloc_path} into "
             f"{db_path} (default scenario '{scenario}').",
             style="green",
         )
@@ -475,20 +527,60 @@ def ledger_unassigned(db_path: Path, scenario: str, as_json: bool) -> None:
         _fail_usage(exc)
         return
 
-    tot_cost = sum(int(r["total_cost_cents"]) for r in rows)
-    tot_alloc = sum(int(r["allocated_cents"]) for r in rows)
-    tot_unassigned = sum(int(r["unassigned_cents"]) for r in rows)
+    per_cur: dict[str, dict[str, int]] = defaultdict(
+        lambda: {
+            "tx_count": 0,
+            "total_cost_cents": 0,
+            "allocated_cents": 0,
+            "unassigned_cents": 0,
+        }
+    )
+    for r in rows:
+        cur = str(r.get("currency") or "USD").upper()
+        bucket = per_cur[cur]
+        bucket["tx_count"] += int(r["tx_count"])
+        bucket["total_cost_cents"] += int(r["total_cost_cents"])
+        bucket["allocated_cents"] += int(r["allocated_cents"])
+        bucket["unassigned_cents"] += int(r["unassigned_cents"])
+
+    currencies = sorted(per_cur)
+    totals_by_currency: dict[str, dict[str, Any]] = {
+        cur: {"currency": cur, **per_cur[cur]} for cur in currencies
+    }
+    if len(currencies) <= 1:
+        only_cur = currencies[0] if currencies else "USD"
+        b = (
+            per_cur[only_cur]
+            if currencies
+            else {
+                "total_cost_cents": 0,
+                "allocated_cents": 0,
+                "unassigned_cents": 0,
+            }
+        )
+        totals: dict[str, Any] = {
+            "currency": only_cur,
+            "heterogeneous_currencies": False,
+            "total_cost_cents": b["total_cost_cents"],
+            "allocated_cents": b["allocated_cents"],
+            "unassigned_cents": b["unassigned_cents"],
+        }
+    else:
+        totals = {
+            "heterogeneous_currencies": True,
+            "currencies": currencies,
+            "total_cost_cents": None,
+            "allocated_cents": None,
+            "unassigned_cents": None,
+        }
 
     if as_json:
         _emit_json(
             {
                 "scenario": scenario,
                 "groups": rows,
-                "totals": {
-                    "total_cost_cents": tot_cost,
-                    "allocated_cents": tot_alloc,
-                    "unassigned_cents": tot_unassigned,
-                },
+                "totals": totals,
+                "totals_by_currency": totals_by_currency,
             }
         )
         return
@@ -497,6 +589,7 @@ def ledger_unassigned(db_path: Path, scenario: str, as_json: bool) -> None:
         console.print("[dim]No direct-cash transactions in ledger.[/dim]")
         return
 
+    multi_cur = len(currencies) > 1
     table = Table(
         title=f"Unassigned Direct Cash (scenario: {scenario})",
         show_header=True,
@@ -508,30 +601,51 @@ def ledger_unassigned(db_path: Path, scenario: str, as_json: bool) -> None:
     table.add_column("Fund", no_wrap=True)
     table.add_column("Period", no_wrap=True)
     table.add_column("Type", no_wrap=True)
+    if multi_cur:
+        table.add_column("Cur", no_wrap=True)
     table.add_column("Rows", justify="right", no_wrap=True)
     table.add_column("Total Cost", justify="right", no_wrap=True)
     table.add_column("Allocated", justify="right", no_wrap=True)
     table.add_column("Unassigned", justify="right", no_wrap=True)
     for row in rows:
-        table.add_row(
+        cur = str(row.get("currency") or "USD").upper()
+        cells = [
             _cell(row["fund"]),
             _cell(row["period"] or "-"),
             _cell(row["tx_type"]),
+        ]
+        if multi_cur:
+            cells.append(_cell(cur))
+        cells += [
             _cell(row["tx_count"]),
-            _cell(format_dollars(row["total_cost_cents"])),
-            _cell(format_dollars(row["allocated_cents"])),
-            _cell(format_dollars(row["unassigned_cents"])),
-        )
+            _cell(format_dollars(row["total_cost_cents"], currency=cur)),
+            _cell(format_dollars(row["allocated_cents"], currency=cur)),
+            _cell(format_dollars(row["unassigned_cents"], currency=cur)),
+        ]
+        table.add_row(*cells)
     table.add_section()
-    table.add_row(
-        _cell("Total", style="bold"),
-        _cell(""),
-        _cell(""),
-        _cell(sum(int(r["tx_count"]) for r in rows), style="bold"),
-        _cell(format_dollars(tot_cost), style="bold"),
-        _cell(format_dollars(tot_alloc), style="bold"),
-        _cell(format_dollars(tot_unassigned), style="bold"),
-    )
+    for cur in currencies:
+        b = per_cur[cur]
+        label = f"Total ({cur})" if multi_cur else "Total"
+        t_cells = [_cell(label, style="bold"), _cell(""), _cell("")]
+        if multi_cur:
+            t_cells.append(_cell(cur, style="bold"))
+        t_cells += [
+            _cell(b["tx_count"], style="bold"),
+            _cell(
+                format_dollars(b["total_cost_cents"], currency=cur),
+                style="bold",
+            ),
+            _cell(
+                format_dollars(b["allocated_cents"], currency=cur),
+                style="bold",
+            ),
+            _cell(
+                format_dollars(b["unassigned_cents"], currency=cur),
+                style="bold",
+            ),
+        ]
+        table.add_row(*t_cells)
     console.print(table)
 
 
@@ -705,12 +819,16 @@ def ledger_fte(
         return
 
     if not people:
-        console.print("[dim]No positive payroll runs found.[/dim]")
+        console.print("[dim]No payroll runs found.[/dim]")
         return
 
     grant_cols = sorted(
         {gid for person in people for gid in person["grant_pct"]}
     )
+    currencies_present = {
+        str(p.get("currency") or "USD").upper() for p in people
+    }
+    multi_cur = len(currencies_present) > 1
     table = Table(
         title=f"Payroll Effort Matrix (scenario: {scenario})",
         show_header=True,
@@ -720,6 +838,8 @@ def ledger_fte(
         collapse_padding=True,
     )
     table.add_column("Person", no_wrap=True)
+    if multi_cur:
+        table.add_column("Cur", no_wrap=True)
     table.add_column("Months", justify="right", no_wrap=True)
     table.add_column("Payroll", justify="right", no_wrap=True)
     for gid in grant_cols:
@@ -728,13 +848,16 @@ def ledger_fte(
     table.add_column("Free %", justify="right", no_wrap=True)
 
     for person in people:
+        cur = str(person.get("currency") or "USD").upper()
         alloc_style = (
             "red" if person["total_allocated_pct"] > 100.0 else "green"
         )
-        row_cells = [
-            _cell(person["payee"]),
+        row_cells = [_cell(person["payee"])]
+        if multi_cur:
+            row_cells.append(_cell(cur))
+        row_cells += [
             _cell(person["month_count"]),
-            _cell(format_dollars(person["payroll_cents"])),
+            _cell(format_dollars(person["payroll_cents"], currency=cur)),
         ]
         for gid in grant_cols:
             pct = person["grant_pct"].get(gid, 0.0)
@@ -802,23 +925,36 @@ def ledger_diff(
             _cell(pct_str, style=d_style),
         )
 
-    tot = diff["totals"]
-    tdc = int(tot["delta_total_cents"])
-    t_style = "green" if tdc > 0 else ("red" if tdc < 0 else "dim")
-    t_sign = "+" if tdc > 0 else ""
-    t_pct = (
-        f"{'+' if tot['delta_pct'] > 0 else ''}{tot['delta_pct']:.2f}%"
-        if tot["delta_pct"] is not None
-        else "n/a"
-    )
+    totals_by_cur = diff["totals_by_currency"]
+    multi_cur = len(totals_by_cur) > 1
     table.add_section()
-    table.add_row(
-        _cell("Total", style="bold"),
-        _cell(format_dollars(tot["a_total_cents"]), style="bold"),
-        _cell(format_dollars(tot["b_total_cents"]), style="bold"),
-        _cell(f"{t_sign}{format_dollars(tdc)}", style=f"bold {t_style}"),
-        _cell(t_pct, style=f"bold {t_style}"),
-    )
+    for cur in sorted(totals_by_cur):
+        tot = totals_by_cur[cur]
+        tdc = int(tot["delta_total_cents"])
+        t_style = "green" if tdc > 0 else ("red" if tdc < 0 else "dim")
+        t_sign = "+" if tdc > 0 else ""
+        t_pct = (
+            f"{'+' if tot['delta_pct'] > 0 else ''}{tot['delta_pct']:.2f}%"
+            if tot["delta_pct"] is not None
+            else "n/a"
+        )
+        label = f"Total ({cur})" if multi_cur else "Total"
+        table.add_row(
+            _cell(label, style="bold"),
+            _cell(
+                format_dollars(tot["a_total_cents"], currency=cur),
+                style="bold",
+            ),
+            _cell(
+                format_dollars(tot["b_total_cents"], currency=cur),
+                style="bold",
+            ),
+            _cell(
+                f"{t_sign}{format_dollars(tdc, currency=cur)}",
+                style=f"bold {t_style}",
+            ),
+            _cell(t_pct, style=f"bold {t_style}"),
+        )
     console.print(table)
 
     # Budget-line delta table when lines exist.

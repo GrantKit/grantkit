@@ -10,13 +10,18 @@ from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any, Optional
 
-from .checks import SETTLED_STATUSES, compute_grant_indirect_base
+from .checks import (
+    SETTLED_STATUSES,
+    compute_grant_indirect_base,
+    normalize_payee,
+)
 from .schema import (
     LedgerError,
     cents_to_dollars,
     get_account_column,
     has_column,
     has_table,
+    is_indirect_allocation,
     percent_of_cents,
     query_unassigned_for_scenario,
 )
@@ -95,7 +100,10 @@ def grant_burn_report(
             SUM(
                 CASE
                     WHEN lower(tier) = 'indirect'
-                      OR lower(budget_line) LIKE 'indirect%'
+                      OR (
+                          lower(tier) != 'direct'
+                          AND lower(budget_line) LIKE 'indirect%'
+                      )
                     THEN amount_cents
                     ELSE 0
                 END
@@ -166,6 +174,7 @@ def unassigned_report(
                 "fund": str(row["fund"]),
                 "period": str(row["period"]),
                 "tx_type": str(row["tx_type"]),
+                "currency": str(row["currency"] or "USD").upper(),
                 "tx_count": int(row["tx_count"]),
                 "total_cost_cents": total,
                 "allocated_cents": alloc,
@@ -250,7 +259,7 @@ def grant_category_summary(
         amt = int(row["amount_cents"])
         cnt = int(row["tx_count"])
         key_lower = line_name.lower()
-        is_ind = tier == "indirect" or key_lower.startswith("indirect")
+        is_ind = is_indirect_allocation(tier, line_name)
         if is_ind:
             indirect_cents += amt
         else:
@@ -432,18 +441,28 @@ def person_effort_matrix(
         params.append(end_m)
     month_sql = ("AND " + " AND ".join(month_clauses)) if month_clauses else ""
 
+    cur_expr = (
+        "upper(COALESCE(NULLIF(trim(currency), ''), 'USD'))"
+        if has_column(conn, "transactions", "currency")
+        else "'USD'"
+    )
+    t_cur_expr = (
+        "upper(COALESCE(NULLIF(trim(t.currency), ''), 'USD'))"
+        if has_column(conn, "transactions", "currency")
+        else "'USD'"
+    )
+
     payroll_rows = conn.execute(
         f"""
-        SELECT payee, service_month, SUM(cost_cents) AS payroll_cents
+        SELECT payee, service_month, {cur_expr} AS currency, cost_cents
         FROM transactions
         WHERE lower(tx_type) IN ('payroll', 'payroll_w2', 'payroll_1099')
-          AND cost_cents > 0
-          AND payee != ''
+          AND cost_cents != 0
+          AND trim(payee) != ''
           AND service_month != ''
           {exclude_clause}
           {month_sql}
-        GROUP BY payee, service_month
-        ORDER BY payee, service_month
+        ORDER BY payee, service_month, tx_id
         """,
         params,
     ).fetchall()
@@ -465,40 +484,60 @@ def person_effort_matrix(
         SELECT
             t.payee,
             t.service_month,
+            {t_cur_expr} AS currency,
             a.grant_id,
-            SUM(a.amount_cents) AS allocated_cents
+            a.amount_cents
         FROM allocations a
         JOIN transactions t ON t.tx_id = a.tx_id
         WHERE a.scenario = ?
           AND lower(t.tx_type) IN ('payroll', 'payroll_w2', 'payroll_1099')
-          AND t.cost_cents > 0
-          AND t.payee != ''
+          AND t.cost_cents != 0
+          AND trim(t.payee) != ''
           AND t.service_month != ''
           {t_exclude_clause}
           {t_month_sql}
-        GROUP BY t.payee, t.service_month, a.grant_id
-        ORDER BY t.payee, t.service_month, a.grant_id
+        ORDER BY t.payee, t.service_month, a.grant_id, a.alloc_id
         """,
         alloc_params,
     ).fetchall()
 
-    # Structure: payee -> month -> payroll_cents
-    payroll_by_person: dict[str, dict[str, int]] = defaultdict(dict)
+    # Structure: (norm_payee, currency) -> month -> net payroll_cents
+    payroll_by_person: dict[tuple[str, str], dict[str, int]] = defaultdict(
+        lambda: defaultdict(int)
+    )
+    display_name: dict[str, str] = {}
     for row in payroll_rows:
-        payroll_by_person[str(row["payee"])][str(row["service_month"])] = int(
-            row["payroll_cents"]
+        raw_payee = str(row["payee"]).strip()
+        norm = normalize_payee(raw_payee)
+        if not norm:
+            continue
+        display_name.setdefault(norm, raw_payee)
+        cur = str(row["currency"] or "USD").upper()
+        payroll_by_person[(norm, cur)][str(row["service_month"])] += int(
+            row["cost_cents"]
         )
 
-    # Structure: (payee, month) -> grant_id -> allocated_cents
-    alloc_by_pm: dict[tuple[str, str], dict[str, int]] = defaultdict(dict)
+    # Structure: (norm_payee, currency, month) -> grant_id -> net allocated
+    alloc_by_pm: dict[tuple[str, str, str], dict[str, int]] = defaultdict(
+        lambda: defaultdict(int)
+    )
     for row in alloc_rows:
-        alloc_by_pm[(str(row["payee"]), str(row["service_month"]))][
+        raw_payee = str(row["payee"]).strip()
+        norm = normalize_payee(raw_payee)
+        if not norm:
+            continue
+        display_name.setdefault(norm, raw_payee)
+        cur = str(row["currency"] or "USD").upper()
+        alloc_by_pm[(norm, cur, str(row["service_month"]))][
             str(row["grant_id"])
-        ] = int(row["allocated_cents"])
+        ] += int(row["amount_cents"])
 
     matrix: list[dict[str, Any]] = []
-    for payee in sorted(payroll_by_person):
-        months_map = payroll_by_person[payee]
+    for norm, cur in sorted(
+        payroll_by_person, key=lambda pair: (display_name[pair[0]], pair[1])
+    ):
+        payee = display_name[norm]
+        months_map = payroll_by_person[(norm, cur)]
         active_months = sorted(months_map)
         total_payroll = sum(months_map.values())
         grant_totals: dict[str, int] = defaultdict(int)
@@ -506,7 +545,7 @@ def person_effort_matrix(
 
         for m in active_months:
             m_payroll = months_map[m]
-            m_grants = alloc_by_pm.get((payee, m), {})
+            m_grants = alloc_by_pm.get((norm, cur, m), {})
             m_alloc = sum(m_grants.values())
             for gid, amt in m_grants.items():
                 grant_totals[gid] += amt
@@ -532,6 +571,7 @@ def person_effort_matrix(
         matrix.append(
             {
                 "payee": payee,
+                "currency": cur,
                 "scenario": scenario,
                 "active_months": active_months,
                 "month_count": len(active_months),
@@ -568,12 +608,21 @@ def scenario_diff(
     all_grant_ids = sorted(set(burn_a) | set(burn_b))
 
     grants_diff: list[dict[str, Any]] = []
-    tot_a_dir = tot_a_ind = tot_a = 0
-    tot_b_dir = tot_b_ind = tot_b = 0
+    per_cur_grants: dict[str, dict[str, int]] = defaultdict(
+        lambda: {
+            "a_dir": 0,
+            "a_ind": 0,
+            "a_tot": 0,
+            "b_dir": 0,
+            "b_ind": 0,
+            "b_tot": 0,
+        }
+    )
 
     for gid in all_grant_ids:
         ra = burn_a[gid]
         rb = burn_b[gid]
+        cur = str(ra["currency"] or "USD").upper()
         a_dir = int(ra["direct_cents"])
         a_ind = int(ra["indirect_cents"])
         a_tot = int(ra["total_allocated_cents"])
@@ -581,12 +630,13 @@ def scenario_diff(
         b_ind = int(rb["indirect_cents"])
         b_tot = int(rb["total_allocated_cents"])
 
-        tot_a_dir += a_dir
-        tot_a_ind += a_ind
-        tot_a += a_tot
-        tot_b_dir += b_dir
-        tot_b_ind += b_ind
-        tot_b += b_tot
+        bucket = per_cur_grants[cur]
+        bucket["a_dir"] += a_dir
+        bucket["a_ind"] += a_ind
+        bucket["a_tot"] += a_tot
+        bucket["b_dir"] += b_dir
+        bucket["b_ind"] += b_ind
+        bucket["b_tot"] += b_tot
 
         # Budget-line breakdown across both scenarios for this grant.
         line_rows = conn.execute(
@@ -652,7 +702,7 @@ def scenario_diff(
             {
                 "grant_id": gid,
                 "name": ra["name"],
-                "currency": ra["currency"],
+                "currency": cur,
                 "award_cents": ra["award_cents"],
                 "award": ra["award"],
                 "a_direct_cents": a_dir,
@@ -678,40 +728,90 @@ def scenario_diff(
             }
         )
 
-    unassigned_a = sum(
-        int(r["unassigned_cents"])
-        for r in unassigned_report(conn, scenario=scenario_a)
+    unassigned_a_by_cur: dict[str, int] = defaultdict(int)
+    for r in unassigned_report(conn, scenario=scenario_a):
+        unassigned_a_by_cur[str(r["currency"]).upper()] += int(
+            r["unassigned_cents"]
+        )
+    unassigned_b_by_cur: dict[str, int] = defaultdict(int)
+    for r in unassigned_report(conn, scenario=scenario_b):
+        unassigned_b_by_cur[str(r["currency"]).upper()] += int(
+            r["unassigned_cents"]
+        )
+
+    all_currencies = sorted(
+        set(per_cur_grants)
+        | set(unassigned_a_by_cur)
+        | set(unassigned_b_by_cur)
     )
-    unassigned_b = sum(
-        int(r["unassigned_cents"])
-        for r in unassigned_report(conn, scenario=scenario_b)
-    )
+    if not all_currencies:
+        all_currencies = ["USD"]
+
+    totals_by_currency: dict[str, dict[str, Any]] = {}
+    for cur in all_currencies:
+        b = per_cur_grants[cur]
+        ua = unassigned_a_by_cur.get(cur, 0)
+        ub = unassigned_b_by_cur.get(cur, 0)
+        totals_by_currency[cur] = {
+            "currency": cur,
+            "a_direct_cents": b["a_dir"],
+            "a_indirect_cents": b["a_ind"],
+            "a_total_cents": b["a_tot"],
+            "b_direct_cents": b["b_dir"],
+            "b_indirect_cents": b["b_ind"],
+            "b_total_cents": b["b_tot"],
+            "delta_direct_cents": b["b_dir"] - b["a_dir"],
+            "delta_indirect_cents": b["b_ind"] - b["a_ind"],
+            "delta_total_cents": b["b_tot"] - b["a_tot"],
+            "a_total": cents_to_dollars(b["a_tot"]),
+            "b_total": cents_to_dollars(b["b_tot"]),
+            "delta_total": cents_to_dollars(b["b_tot"] - b["a_tot"]),
+            "delta_pct": _delta_pct(b["a_tot"], b["b_tot"]),
+            "a_unassigned_cents": ua,
+            "b_unassigned_cents": ub,
+            "delta_unassigned_cents": ub - ua,
+            "a_unassigned": cents_to_dollars(ua),
+            "b_unassigned": cents_to_dollars(ub),
+            "delta_unassigned": cents_to_dollars(ub - ua),
+        }
+
+    if len(all_currencies) == 1:
+        single_cur = all_currencies[0]
+        totals: dict[str, Any] = {
+            "heterogeneous_currencies": False,
+            **totals_by_currency[single_cur],
+        }
+    else:
+        totals = {
+            "heterogeneous_currencies": True,
+            "currencies": all_currencies,
+            "a_direct_cents": None,
+            "a_indirect_cents": None,
+            "a_total_cents": None,
+            "b_direct_cents": None,
+            "b_indirect_cents": None,
+            "b_total_cents": None,
+            "delta_direct_cents": None,
+            "delta_indirect_cents": None,
+            "delta_total_cents": None,
+            "a_total": None,
+            "b_total": None,
+            "delta_total": None,
+            "delta_pct": None,
+            "a_unassigned_cents": None,
+            "b_unassigned_cents": None,
+            "delta_unassigned_cents": None,
+            "a_unassigned": None,
+            "b_unassigned": None,
+            "delta_unassigned": None,
+        }
 
     return {
         "scenario_a": scenario_a,
         "scenario_b": scenario_b,
         "grants": grants_diff,
-        "totals": {
-            "a_direct_cents": tot_a_dir,
-            "a_indirect_cents": tot_a_ind,
-            "a_total_cents": tot_a,
-            "b_direct_cents": tot_b_dir,
-            "b_indirect_cents": tot_b_ind,
-            "b_total_cents": tot_b,
-            "delta_direct_cents": tot_b_dir - tot_a_dir,
-            "delta_indirect_cents": tot_b_ind - tot_a_ind,
-            "delta_total_cents": tot_b - tot_a,
-            "a_total": cents_to_dollars(tot_a),
-            "b_total": cents_to_dollars(tot_b),
-            "delta_total": cents_to_dollars(tot_b - tot_a),
-            "delta_pct": _delta_pct(tot_a, tot_b),
-            "a_unassigned_cents": unassigned_a,
-            "b_unassigned_cents": unassigned_b,
-            "delta_unassigned_cents": unassigned_b - unassigned_a,
-            "a_unassigned": cents_to_dollars(unassigned_a),
-            "b_unassigned": cents_to_dollars(unassigned_b),
-            "delta_unassigned": cents_to_dollars(unassigned_b - unassigned_a),
-        },
+        "totals": totals,
+        "totals_by_currency": totals_by_currency,
     }
 
 
@@ -766,20 +866,17 @@ def export_beancount(
     for arow in alloc_rows:
         allocs_by_tx[str(arow["tx_id"])].append(arow)
 
-    # Determine operating currency and earliest open date.
+    # Determine operating currency; open_date is finalized from the minimum
+    # resolved tx_date across all emitted transactions so open directives
+    # always precede every posting (bean-check invariant).
     currencies = [
         str(r["currency"] or "USD").upper() for r in tx_rows if r["currency"]
     ]
     operating_currency = currencies[0] if currencies else "USD"
-    dates = [
-        str(r["service_date"])[:10]
-        for r in tx_rows
-        if str(r["service_date"] or "").strip()
-    ]
-    open_date = min(dates) if dates else "2000-01-01"
+    fallback_date = "2000-01-01"
 
     accounts_used: set[str] = {checking_account}
-    tx_blocks: list[str] = []
+    emitted_blocks: list[tuple[str, str, str]] = []
     excluded_comments: list[str] = []
 
     for tx in tx_rows:
@@ -798,14 +895,14 @@ def export_beancount(
             continue
 
         cur = str(tx["currency"] or operating_currency).upper()
-        tx_date = (
-            str(tx["service_date"] or tx["paid_date"] or open_date)[:10]
-            or open_date
-        )
+        raw_svc = str(tx["service_date"] or "").strip()
+        raw_paid = str(tx["paid_date"] or "").strip()
+        tx_date = (raw_svc or raw_paid or fallback_date)[:10]
         tx_allocs = allocs_by_tx.get(tx_id, [])
         is_cash = int(tx["is_direct_cash"] or 0) == 1
         cost_cents = int(tx["cost_cents"])
         status = str(tx["status"] or "PAID").strip().upper()
+        tx_type_lower = str(tx["tx_type"] or "expense").strip().lower()
         flag = "*" if status in SETTLED_STATUSES or not is_cash else "!"
         payee = _bc_escape(str(tx["payee"] or "Unknown"))
         narration = _bc_escape(
@@ -865,29 +962,71 @@ def export_beancount(
                 lines.append(
                     f"  {acct:<52} {cents_to_dollars(amt):>12} {cur}{suffix}"
                 )
-            tx_blocks.append("\n".join(lines))
+            emitted_blocks.append((tx_date, tx_id, "\n".join(lines)))
         else:
-            # Non-cash indirect cost accrual rows.
-            for arow in tx_allocs:
-                amt = int(arow["amount_cents"])
-                if amt == 0:
-                    continue
-                g_seg = _beancount_segment(str(arow["grant_id"]), "Grant")
-                l_seg = _beancount_segment(
-                    str(arow["budget_line"] or "Indirect"), "Indirect"
-                )
-                exp_acct = f"Expenses:Grant:{g_seg}:{l_seg}"
-                rec_acct = f"Income:IndirectRecovery:{g_seg}"
-                accounts_used.add(exp_acct)
-                accounts_used.add(rec_acct)
+            # Non-cash rows: indirect recovery vs non-cash direct accruals.
+            non_zero_allocs = [
+                a for a in tx_allocs if int(a["amount_cents"]) != 0
+            ]
+            if non_zero_allocs:
+                for arow in non_zero_allocs:
+                    amt = int(arow["amount_cents"])
+                    g_seg = _beancount_segment(str(arow["grant_id"]), "Grant")
+                    is_ind = is_indirect_allocation(
+                        str(arow["tier"] or ""),
+                        str(arow["budget_line"] or ""),
+                    )
+                    default_line = "Indirect" if is_ind else "Direct"
+                    l_seg = _beancount_segment(
+                        str(arow["budget_line"] or default_line), default_line
+                    )
+                    exp_acct = f"Expenses:Grant:{g_seg}:{l_seg}"
+                    credit_acct = (
+                        f"Income:IndirectRecovery:{g_seg}"
+                        if is_ind
+                        else "Liabilities:AccruedExpenses"
+                    )
+                    accounts_used.add(exp_acct)
+                    accounts_used.add(credit_acct)
+                    lines = [
+                        f'{tx_date} * "{payee}" "{narration}"',
+                        f'  tx_id: "{_bc_escape(tx_id)}"',
+                        f'  scenario: "{_bc_escape(scenario)}"',
+                        f"  {exp_acct:<52} {cents_to_dollars(amt):>12} {cur}",
+                        (
+                            f"  {credit_acct:<52} "
+                            f"{cents_to_dollars(-amt):>12} {cur}"
+                        ),
+                    ]
+                    emitted_blocks.append((tx_date, tx_id, "\n".join(lines)))
+            elif tx_type_lower not in ("income", "indirect") and (
+                cost_cents != 0
+            ):
+                f_seg = _beancount_segment(str(tx["fund"] or "General"))
+                t_seg = _beancount_segment(str(tx["tx_type"] or "Accrual"))
+                unassigned_acct = f"Expenses:Unassigned:{f_seg}:{t_seg}"
+                accrual_acct = "Liabilities:AccruedExpenses"
+                accounts_used.add(unassigned_acct)
+                accounts_used.add(accrual_acct)
                 lines = [
                     f'{tx_date} * "{payee}" "{narration}"',
                     f'  tx_id: "{_bc_escape(tx_id)}"',
-                    f'  scenario: "{_bc_escape(scenario)}"',
-                    f"  {exp_acct:<52} {cents_to_dollars(amt):>12} {cur}",
-                    f"  {rec_acct:<52} {cents_to_dollars(-amt):>12} {cur}",
+                    f'  source: "{_bc_escape(str(tx["source"] or ""))}"',
+                    f"  {unassigned_acct:<52} {cents_to_dollars(cost_cents):>12} {cur}",
+                    (
+                        f"  {accrual_acct:<52} "
+                        f"{cents_to_dollars(-cost_cents):>12} {cur}"
+                    ),
                 ]
-                tx_blocks.append("\n".join(lines))
+                emitted_blocks.append((tx_date, tx_id, "\n".join(lines)))
+
+    emitted_blocks.sort(key=lambda item: (item[0], item[1]))
+    open_date = (
+        min(item[0] for item in emitted_blocks)
+        if emitted_blocks
+        else fallback_date
+    )
+    tx_blocks = [item[2] for item in emitted_blocks]
 
     header_lines = [
         f'option "title" "{_bc_escape(title)}"',

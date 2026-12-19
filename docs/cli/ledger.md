@@ -15,11 +15,11 @@ values are stored and checked in exact integer cents (`Decimal` with
 
 | Command | Description |
 |---------|-------------|
-| `grantkit ledger init [DB] [--private]` | Initialize a new SQLite ledger database (`--private` sets mode `0600`). |
-| `grantkit ledger build [CONFIG_PATH] [--output DB] [--private] [--json] [--strict]` | Atomically compile a declarative `ledger.yaml` into SQLite and run all invariant checks. |
-| `grantkit ledger import-grants GRANTS_YAML [--db DB]` | Import/update grant terms and optional approved `budget_lines` from YAML. |
-| `grantkit ledger import CSV_PATH --preset ... [--db DB]` | Import transactions from `canonical`, `quickbooks`, `rippling`, or `opencollective` CSV with SHA-256 provenance and source tie-out. |
-| `grantkit ledger allocate ALLOC_PATH [--db DB] [--scenario NAME]` | Import allocations from YAML or CSV (`amount`, `amount_cents`, `pct`, explicit indirect, or `auto_indirect`). |
+| `grantkit ledger init [DB] [--private/--no-private]` | Initialize a new SQLite ledger database (`0600` owner-only by default). |
+| `grantkit ledger build [CONFIG_PATH] [--output DB] [--private/--no-private] [--json] [--strict]` | Atomically compile a declarative `ledger.yaml` into SQLite and run all invariant checks. |
+| `grantkit ledger import-grants GRANTS_YAML [--db DB] [--private/--no-private]` | Import/update grant terms and optional approved `budget_lines` from YAML. |
+| `grantkit ledger import CSV_PATH --preset ... [--db DB] [--expected-total AMOUNT]` | Import transactions from `canonical`, `quickbooks`, `rippling`, or `opencollective` CSV with SHA-256 provenance and source tie-out (exits `1` on `--expected-total` mismatch; records `UNVERIFIED` when omitted). |
+| `grantkit ledger allocate ALLOC_PATH [--db DB] [--scenario NAME] [--append]` | Import allocations from YAML or CSV (`amount`, `amount_cents`, `pct`, explicit indirect, or `auto_indirect`). Replaces touched scenario(s) idempotently unless `--append` is passed. |
 | `grantkit ledger exclude TX_ID [--duplicate-of ID] [--reason TEXT]` | Record an auditable duplicate exclusion without deleting raw source rows. |
 | `grantkit ledger check [--db DB] [--scenario NAME] [--json] [--strict]` | Run all ledger invariant checks and exit `1` on errors (or warnings under `--strict`). |
 | `grantkit ledger status [--db DB] [--scenario NAME] [--json]` | Grant burn summary (award, direct, indirect, total allocated, remaining). |
@@ -126,24 +126,36 @@ Every invariant returns GrantKit's native `CheckItem` / `CheckResult`:
 
 | Rule | Level | What it enforces |
 |------|-------|------------------|
-| `ledger_source_tieout` | error | Every imported CSV must tie out to its `expected_total` to the exact cent (`source_sha256` recorded for provenance). |
-| `ledger_no_overallocated_tx` | error | Sum of allocations on any `(tx_id, scenario)` cannot exceed `cost_cents`. |
-| `ledger_excluded_tx_allocated` | error | A transaction recorded in `excluded_transactions` (dedup) cannot carry non-zero allocations. |
-| `ledger_person_month_cap` | error | Per `(payee, service_month, scenario)`, allocated payroll cannot exceed `100.00%` of positive payroll runs (`2 CFR 200.430(g)(1)(iii)`). Negative tax-credit adjustments (e.g. FUTA refunds) do not shrink the denominator. |
+| `ledger_source_tieout` | error | Every imported CSV must tie out to its `expected_total` to the exact cent and match live `transactions` row counts and totals (`source_sha256` recorded for provenance; sources without `expected_total` are recorded as `UNVERIFIED`). |
+| `ledger_no_overallocated_tx` | error | Enforces per-row sign bounds and cost ceilings on every `(tx_id, scenario)`: positive cash rows cannot carry negative allocations (no sign cancellation) or exceed `cost_cents`, refund rows must stay within `[cost_cents, 0]`, and zero-cost cash rows cannot carry non-zero allocations. |
+| `ledger_excluded_tx_allocated` | error | A transaction recorded in `excluded_transactions` (dedup) cannot carry non-zero allocations (checked on `SUM(ABS(amount_cents)) > 0`). |
+| `ledger_exclusion_chain` | error | Forbids chained or cyclic exclusions where `excluded_transactions.duplicate_of` points to another excluded transaction. |
+| `ledger_person_month_cap` | error | Per `(normalized payee, service_month, currency, scenario)`, net allocated payroll cannot exceed `100.00%` of net payroll runs (`2 CFR 200.430(g)(1)(iii)` and `2 CFR 200.406` applicable credits). Voided paychecks and employer tax refunds reduce net payroll; credit refunds back to grants with negative allocations on the refund row. |
 | `ledger_grant_award_cap` | error | Total allocated (direct + indirect) on `(grant_id, scenario)` cannot exceed `award_cents`. |
 | `ledger_indirect_cap` | error | Indirect allocated on `(grant_id, scenario)` cannot exceed `floor(eligible_base * indirect_rate_bps / 10000) + $0.01`. Under `mtdc` (`2 CFR 200.414(f)`), rows marked `mtdc_excluded` on the budget line or allocation are excluded from the base. |
-| `ledger_window_compliance` | error (warning w/ `window_exception`) | Enforces `service_date` inside `[start_date - pre_award_days, end_date]` (`2 CFR 200.403(h)`) and `paid_date <= end_date + liquidation_days` (`2 CFR 200.344(b)`). Generic `rule_cite` never bypasses window enforcement; an explicit `window_exception` downgrades error to a visible audit warning. |
-| `ledger_fund_isolation` | error (warning w/ `fund_exception`) | Enforces `tx.fund == grant.fund` on allocated direct-cash rows; an explicit `fund_exception` downgrades error to a visible audit warning for documented cross-fund recharges. |
+| `ledger_mtdc_exclusion_review` | warning | Under `indirect_base: mtdc` with a positive indirect rate, flags direct lines matching equipment, capital, participant support, space rental, or tuition that lack `mtdc_excluded: true`. |
+| `ledger_window_compliance` | error (warning w/ `window_exception`) | Enforces `service_date` inside `[start_date - pre_award_days, end_date]` (`2 CFR 200.403(h)`) and `paid_date <= end_date + liquidation_days` (`2 CFR 200.344(b)`), including flagging missing dates. Generic `rule_cite` never bypasses window enforcement; an explicit `window_exception` downgrades error to a visible audit warning. |
+| `ledger_fund_isolation` | error (warning w/ `fund_exception`) | Enforces `tx.fund == grant.fund` (including rejecting blank `tx.fund` against restricted grants) on allocated direct-cash rows; an explicit `fund_exception` downgrades error to a visible audit warning for documented cross-fund recharges. |
 | `ledger_currency_match` | error | Enforces `tx.currency == grant.currency` on every allocated transaction so unconverted foreign amounts never mix into grant totals. |
-| `ledger_cross_source_duplicates` | warning | Flags direct-cash transactions from different sources sharing the same normalized payee, exact positive cost, and `paid_date` within ±7 days unless resolved in `excluded_transactions`. |
+| `ledger_cross_source_duplicates` | warning | Flags direct-cash transactions from different sources sharing the same normalized payee, exact positive cost, same currency, and `paid_date` or `service_date` within ±7 days unless resolved in `excluded_transactions`. |
 | `ledger_unpaid_allocations` | warning | Flags allocated direct-cash transactions whose status is not `PAID`, `CLEARED`, or `SETTLED`. |
 | `ledger_budget_line_variance` | warning | When a grant declares `budget_lines`, flags lines exceeding their approved budget (plus optional `variance_warn_pct`) and allocations to unbudgeted lines. |
+
+### MTDC subaward threshold splitting (`2 CFR 200.1` / `200.414(f)`)
+
+Under federal MTDC rules, only the first `$25,000` (or `$50,000` under the
+2024 Uniform Guidance revision) of each subaward is includable in the MTDC
+base; amounts above that threshold are excluded. Represent a subaward that
+crosses the threshold as two allocation rows on the same transaction — the
+eligible portion with `mtdc_excluded: false` and the excess portion with
+`mtdc_excluded: true` — so `ledger_indirect_cap` and `auto_indirect` compute
+the exact MTDC base automatically.
 
 ## Privacy and data boundary
 
 Keep real accounting CSVs, SQLite ledger files, and exported Beancount journals
-in private repositories or encrypted directories outside public repos. Use
-`--private` on `init`, `build`, and `export-beancount` to enforce `0600`
-owner-only file permissions, and use `grantkit ledger grant <grant_id>` when
-generating funder-facing summaries (individual payee names are excluded by
-design).
+in private repositories or encrypted directories outside public repos. `init`,
+`build`, `import-grants`, `import`, and `export-beancount` enforce `0600`
+owner-only file permissions by default (override with `--no-private` when
+needed), and `grantkit ledger grant <grant_id>` generates funder-facing
+summaries with individual payee names excluded by design.

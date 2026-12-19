@@ -396,17 +396,27 @@ def _seed_core_ledger(tmp_path: Path):
     return conn
 
 
-def test_negative_futa_credit_does_not_cause_false_person_month_error(
+def test_net_payroll_voided_checks_and_futa_applicable_credits(
     tmp_path: Path,
 ):
+    """Net payroll enforces 2 CFR 200.430(g)(1)(iii) and 2 CFR 200.406 credits,
+    catching voided-paycheck double billing and uncredited tax refunds while
+    handling post-termination negative-net months safely."""
     conn = _seed_core_ledger(tmp_path)
     try:
         rip_csv = tmp_path / "payroll.csv"
         rip_csv.write_text(
             "Employee,Start date,End date,Pay date,Gross pay,Employer taxes,Employer benefits\n"
+            # Ada Jan: $5k + $5k - $150 FUTA credit = $9,850 net
             "Ada Lovelace,2026-01-01,2026-01-15,2026-01-20,4000,500,500\n"
             "Ada Lovelace,2026-01-16,2026-01-31,2026-02-05,4000,500,500\n"
-            "Ada Lovelace,2026-01-16,2026-01-31,2026-02-05,0,-150,0\n",
+            "Ada Lovelace,2026-01-16,2026-01-31,2026-02-05,0,-150,0\n"
+            # Grace Feb: original $5k + void -$5k + reissue $5k = $5,000 net
+            "Grace Hopper,2026-02-01,2026-02-15,2026-02-20,4000,500,500\n"
+            "Grace Hopper,2026-02-01,2026-02-15,2026-02-20,-4000,-500,-500\n"
+            "Grace Hopper,2026-02-01,2026-02-15,2026-02-22,4000,500,500\n"
+            # Alan Mar: post-termination -$150 tax credit only ($0 wages -> -$150 net)
+            "Alan Turing,2026-03-01,2026-03-15,2026-03-20,0,-150,0\n",
             encoding="utf-8",
         )
         import_transactions_csv(
@@ -416,13 +426,65 @@ def test_negative_futa_credit_does_not_cause_false_person_month_error(
             source_name="rippling",
             fund="main",
         )
-        # Allocate 100% of BOTH positive payroll runs ($5k + $5k = $10k)
-        # across grant-alpha and grant-beta. Negative -$150 credit must NOT
-        # shrink denominator to $9,850!
-        alloc_yml = tmp_path / "alloc.yaml"
-        alloc_yml.write_text(
+
+        # (a) Uncredited FUTA refund ($10,000 billed on $9,850 net) AND
+        #     voided+reissued check double billing ($10,000 billed on $5,000 net)
+        #     MUST both fail ledger_person_month_cap!
+        bad_alloc = tmp_path / "bad_payroll_alloc.yaml"
+        bad_alloc.write_text(
             yaml.safe_dump(
                 {
+                    "scenario": "uncredited",
+                    "allocations": [
+                        {
+                            "tx_id": "RIP-rippling-0001",
+                            "grant_id": "grant-alpha",
+                            "budget_line": "Personnel",
+                            "pct": 100,
+                        },
+                        {
+                            "tx_id": "RIP-rippling-0002",
+                            "grant_id": "grant-alpha",
+                            "budget_line": "Personnel",
+                            "pct": 100,
+                        },
+                        {
+                            "tx_id": "RIP-rippling-0004",
+                            "grant_id": "grant-alpha",
+                            "budget_line": "Personnel",
+                            "pct": 100,
+                        },
+                        {
+                            "tx_id": "RIP-rippling-0006",
+                            "grant_id": "grant-beta",
+                            "budget_line": "Personnel",
+                            "pct": 100,
+                        },
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        import_allocations(conn, bad_alloc)
+        res_bad = check_ledger(conn, scenario="uncredited")
+        pm_errs = [
+            i
+            for i in _rule_items(res_bad, "ledger_person_month_cap")
+            if i.level == "error"
+        ]
+        assert len(pm_errs) == 2
+        assert any("Ada Lovelace" in e.message for e in pm_errs)
+        assert any("Grace Hopper" in e.message for e in pm_errs)
+        assert all(e.citation == "2 CFR 200.430(g)(1)(iii)" for e in pm_errs)
+
+        # (b) Properly crediting -$150 FUTA refund back to grant-alpha,
+        #     billing only the reissued paycheck for Grace ($5k net), and
+        #     crediting Alan's post-termination -$150 refund -> 0 errors, no div-by-zero!
+        ok_alloc = tmp_path / "ok_payroll_alloc.yaml"
+        ok_alloc.write_text(
+            yaml.safe_dump(
+                {
+                    "scenario": "credited",
                     "allocations": [
                         {
                             "tx_id": "RIP-rippling-0001",
@@ -442,50 +504,58 @@ def test_negative_futa_credit_does_not_cause_false_person_month_error(
                             "budget_line": "Personnel",
                             "pct": 100,
                         },
-                    ]
+                        {
+                            "tx_id": "RIP-rippling-0003",
+                            "grant_id": "grant-alpha",
+                            "budget_line": "Personnel",
+                            "amount": "-150.00",
+                        },
+                        {
+                            "tx_id": "RIP-rippling-0006",
+                            "grant_id": "grant-beta",
+                            "budget_line": "Personnel",
+                            "pct": 100,
+                        },
+                        {
+                            "tx_id": "RIP-rippling-0007",
+                            "grant_id": "grant-beta",
+                            "budget_line": "Personnel",
+                            "amount": "-150.00",
+                        },
+                    ],
                 }
             ),
             encoding="utf-8",
         )
-        import_allocations(conn, alloc_yml)
+        import_allocations(conn, ok_alloc)
+        res_ok = check_ledger(conn, scenario="credited")
+        assert res_ok.errors == 0
+        assert res_ok.warnings == 0
 
-        res = check_ledger(conn)
-        assert res.errors == 0
-        assert res.warnings == 0
-        pm_items = _rule_items(res, "ledger_person_month_cap")
-        assert len(pm_items) == 1
-        assert pm_items[0].level == "pass"
-
-        # Verify SQL view v_person_month_audit directly too
-        view_row = conn.execute(
+        # Verify SQL view v_person_month_audit directly on net payroll
+        ada_view = conn.execute(
             "SELECT payroll_cents, allocated_cents, pct_allocated "
             "FROM v_person_month_audit "
-            "WHERE payee = 'Ada Lovelace' AND service_month = '2026-01'"
+            "WHERE payee = 'Ada Lovelace' AND service_month = '2026-01' "
+            "AND scenario = 'credited'"
         ).fetchone()
-        assert view_row["payroll_cents"] == 1000000
-        assert view_row["allocated_cents"] == 1000000
-        assert view_row["pct_allocated"] == 100.0
+        assert ada_view["payroll_cents"] == 985000
+        assert ada_view["allocated_cents"] == 985000
+        assert ada_view["pct_allocated"] == 100.0
 
-        # Now add 1 cent over-allocation -> MUST trigger both over-tx & person-month error!
+        # (c) Net positive allocation (+$50 net = -$150 + $200) on Alan's
+        #     negative-net month (-$150) -> ERROR!
         conn.execute(
-            "INSERT INTO allocations (tx_id, grant_id, scenario, budget_line, amount_cents) "
-            "VALUES ('RIP-rippling-0002', 'grant-beta', 'default', 'Personnel', 1)"
+            "INSERT INTO allocations "
+            "(tx_id, grant_id, scenario, budget_line, amount_cents) "
+            "VALUES ('RIP-rippling-0007', 'grant-beta', 'credited', 'Personnel', 20000)"
         )
         conn.commit()
-        res_bad = check_ledger(conn)
-        pm_errs = [
-            i
-            for i in _rule_items(res_bad, "ledger_person_month_cap")
-            if i.level == "error"
-        ]
-        tx_errs = [
-            i
-            for i in _rule_items(res_bad, "ledger_no_overallocated_tx")
-            if i.level == "error"
-        ]
-        assert len(pm_errs) == 1
-        assert pm_errs[0].citation == "2 CFR 200.430(g)(1)(iii)"
-        assert len(tx_errs) == 1
+        res_pos_on_neg = check_ledger(conn, scenario="credited")
+        assert any(
+            i.level == "error" and "Alan Turing" in i.message
+            for i in _rule_items(res_pos_on_neg, "ledger_person_month_cap")
+        )
     finally:
         conn.close()
 
@@ -972,7 +1042,7 @@ def test_declarative_build_reports_diff_and_beancount(tmp_path: Path):
         # Indirect = 15% of $14,000 MTDC = $2,100
         assert by_line["Indirect Costs"]["amount_cents"] == 210000
 
-        # FTE effort matrix (Ada active 2026-01 & 2026-02; Grace active 2026-01, -$100 credit ignored)
+        # FTE effort matrix (Ada active 2026-01 & 2026-02; Grace net payroll = $7,500 - $100 = $7,400)
         fte = {
             p["payee"]: p
             for p in person_effort_matrix(conn, scenario="effort_certified")
@@ -984,9 +1054,9 @@ def test_declarative_build_reports_diff_and_beancount(tmp_path: Path):
             "grant-beta": 10.0,
         }
         assert fte["Ada Lovelace"]["free_pct"] == 20.0
-        assert fte["Grace Hopper"]["payroll_cents"] == 750000
-        assert fte["Grace Hopper"]["grant_pct"] == {"grant-beta": 80.0}
-        assert fte["Grace Hopper"]["free_pct"] == 20.0
+        assert fte["Grace Hopper"]["payroll_cents"] == 740000
+        assert fte["Grace Hopper"]["grant_pct"] == {"grant-beta": 81.08}
+        assert fte["Grace Hopper"]["free_pct"] == 18.92
 
         # Month-filtered FTE
         fte_feb = person_effort_matrix(
@@ -1838,3 +1908,996 @@ def test_fund_isolation_and_currency_match_guards(tmp_path: Path):
         assert "GBP" in cur_items[0].message
     finally:
         conn.close()
+
+
+# -- Regression tests for Carbon PR #28 audit findings ------------------
+
+
+def test_must_fix_1_duplicate_tx_id_source_collision_and_db_tieout(
+    tmp_path: Path,
+):
+    conn = _seed_core_ledger(tmp_path)
+    try:
+        # 1a. Duplicate tx_id within a single CSV must fail loudly.
+        dup_csv = tmp_path / "dup_in_csv.csv"
+        dup_csv.write_text(
+            "tx_id,service_date,paid_date,status,tx_type,account,payee,description,amount\n"
+            "DUP-1,2026-01-10,2026-01-10,PAID,expense,Cloud,Vendor A,Part 1,600.00\n"
+            "DUP-1,2026-01-10,2026-01-10,PAID,expense,Cloud,Vendor A,Part 2,400.00\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(LedgerError, match="Duplicate tx_id 'DUP-1'"):
+            import_transactions_csv(
+                conn, dup_csv, preset="canonical", source_name="s_dup"
+            )
+
+        # 1b. Cross-source tx_id collision must fail loudly.
+        s1_csv = tmp_path / "s1.csv"
+        s1_csv.write_text(
+            "tx_id,service_date,paid_date,status,tx_type,account,payee,description,amount\n"
+            "SHARED-1,2026-01-10,2026-01-10,PAID,expense,Cloud,Vendor A,Row 1,100.00\n"
+            "SHARED-2,2026-01-11,2026-01-11,PAID,expense,Cloud,Vendor A,Row 2,200.00\n",
+            encoding="utf-8",
+        )
+        s2_csv = tmp_path / "s2.csv"
+        s2_csv.write_text(
+            "tx_id,service_date,paid_date,status,tx_type,account,payee,description,amount\n"
+            "SHARED-1,2026-01-10,2026-01-10,PAID,expense,Cloud,Vendor A,Collision,100.00\n",
+            encoding="utf-8",
+        )
+        import_transactions_csv(
+            conn,
+            s1_csv,
+            preset="canonical",
+            source_name="src_one",
+            fund="main",
+            expected_total=Decimal("300.00"),
+        )
+        with pytest.raises(LedgerError, match="collides with an existing"):
+            import_transactions_csv(
+                conn, s2_csv, preset="canonical", source_name="src_two"
+            )
+
+        # 1c. Re-importing a shortened CSV removes stale rows while preserving
+        #     existing allocations on surviving rows.
+        alloc_yml = tmp_path / "a.yaml"
+        alloc_yml.write_text(
+            yaml.safe_dump(
+                [
+                    {
+                        "tx_id": "SHARED-1",
+                        "grant_id": "grant-alpha",
+                        "budget_line": "Equipment",
+                        "amount": "100.00",
+                    }
+                ]
+            ),
+            encoding="utf-8",
+        )
+        import_allocations(conn, alloc_yml)
+
+        s1_short = tmp_path / "s1_short.csv"
+        s1_short.write_text(
+            "tx_id,service_date,paid_date,status,tx_type,account,payee,description,amount\n"
+            "SHARED-1,2026-01-10,2026-01-10,PAID,expense,Cloud,Vendor A,Row 1,100.00\n",
+            encoding="utf-8",
+        )
+        t_re = import_transactions_csv(
+            conn,
+            s1_short,
+            preset="canonical",
+            source_name="src_one",
+            fund="main",
+            expected_total=Decimal("100.00"),
+        )
+        assert t_re.status == "OK"
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM transactions WHERE source = 'src_one'"
+            ).fetchone()[0]
+            == 1
+        )
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM allocations WHERE tx_id = 'SHARED-1'"
+            ).fetchone()[0]
+            == 1
+        )
+
+        # 1d. DB drift (row tampered after import) caught by _check_source_tieouts!
+        conn.execute(
+            "UPDATE transactions SET cost_cents = 5000 WHERE tx_id = 'SHARED-1'"
+        )
+        conn.commit()
+        res_drift = check_ledger(conn)
+        tie_errs = [
+            i
+            for i in _rule_items(res_drift, "ledger_source_tieout")
+            if i.level == "error"
+        ]
+        assert len(tie_errs) == 1
+        assert "DB drift" in tie_errs[0].message
+    finally:
+        conn.close()
+
+    # 1e. Duplicate resolved source names in ledger.yaml rejected.
+    (tmp_path / "d1").mkdir()
+    (tmp_path / "d2").mkdir()
+    (tmp_path / "d1" / "q1.csv").write_text(
+        "tx_id,service_date,amount\nA1,2026-01-01,10.00\n", encoding="utf-8"
+    )
+    (tmp_path / "d2" / "q1.csv").write_text(
+        "tx_id,service_date,amount\nB1,2026-01-02,20.00\n", encoding="utf-8"
+    )
+    cfg = tmp_path / "dup_sources.yaml"
+    cfg.write_text(
+        yaml.safe_dump(
+            {
+                "sources": [
+                    {"path": "d1/q1.csv"},
+                    {"path": "d2/q1.csv"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(LedgerError, match="Duplicate source name 'q1'"):
+        build_ledger_from_yaml(cfg)
+
+    # 1f. Legacy external DB with descriptive source_tieouts label (0 rows in
+    #     transactions matching that descriptive string, blank source_path)
+    #     still passes when diff_cents == 0.
+    legacy = init_db(":memory:")
+    try:
+        legacy.execute(
+            "INSERT INTO transactions (tx_id, source, fund, service_date, "
+            "service_month, paid_date, status, tx_type, cost_cents) "
+            "VALUES ('L1', 'export.xlsx row 2', 'main', '2026-01-05', "
+            "'2026-01', '2026-01-05', 'PAID', 'expense', 50000)"
+        )
+        legacy.execute(
+            "INSERT INTO source_tieouts "
+            "(source_name, expected_cents, ingested_cents, diff_cents, "
+            "row_count, status, source_sha256, source_path) "
+            "VALUES ('Descriptive Export Label', 50000, 50000, 0, 1, 'OK', '', '')"
+        )
+        legacy.commit()
+        res_leg = check_ledger(legacy)
+        assert [
+            i.level for i in _rule_items(res_leg, "ledger_source_tieout")
+        ] == ["pass"]
+    finally:
+        legacy.close()
+
+
+def test_must_fix_2_per_row_sign_bounds_and_no_sign_cancellation(
+    tmp_path: Path,
+):
+    conn = _seed_core_ledger(tmp_path)
+    try:
+        tx_csv = tmp_path / "sign_tx.csv"
+        tx_csv.write_text(
+            "tx_id,service_date,paid_date,status,tx_type,account,payee,description,amount\n"
+            "POS-1,2026-02-01,2026-02-01,PAID,expense,Supplies,Vendor A,Positive,100.00\n"
+            "REF-1,2026-02-02,2026-02-02,PAID,expense,Supplies,Vendor A,Refund,-100.00\n"
+            "ZERO-1,2026-02-03,2026-02-03,PAID,expense,Supplies,Vendor A,Zero,0.00\n"
+            "DUP-1,2026-02-04,2026-02-04,PAID,expense,Supplies,Vendor B,Dup,1000.00\n",
+            encoding="utf-8",
+        )
+        import_transactions_csv(
+            conn, tx_csv, preset="canonical", source_name="signs", fund="main"
+        )
+        import_exclusions(conn, [{"tx_id": "DUP-1", "reason": "Dup"}])
+
+        # Importer rejects every sign-bound violation up front.
+        for bad_entry in (
+            {
+                "tx_id": "POS-1",
+                "grant_id": "grant-alpha",
+                "budget_line": "Equipment",
+                "amount": "-50.00",
+            },
+            {
+                "tx_id": "REF-1",
+                "grant_id": "grant-alpha",
+                "budget_line": "Equipment",
+                "amount": "50.00",
+            },
+            {
+                "tx_id": "REF-1",
+                "grant_id": "grant-alpha",
+                "budget_line": "Equipment",
+                "amount": "-200.00",
+            },
+            {
+                "tx_id": "ZERO-1",
+                "grant_id": "grant-alpha",
+                "budget_line": "Equipment",
+                "amount": "-10.00",
+            },
+            {
+                "grant_id": "grant-alpha",
+                "tier": "indirect",
+                "amount": "-10.00",
+            },
+        ):
+            bad_yml = tmp_path / "bad_sign.yaml"
+            bad_yml.write_text(yaml.safe_dump([bad_entry]), encoding="utf-8")
+            with pytest.raises(LedgerError):
+                import_allocations(conn, bad_yml)
+
+        # Direct SQL sign-cancellation attack on POS-1 (-$50k + +$50.1k = $100),
+        # unbounded negative credit on REF-1 (-$50k), non-zero on ZERO-1 (-$100),
+        # and +/-$1k cancellation on excluded DUP-1 MUST all be caught!
+        conn.executemany(
+            "INSERT INTO allocations (tx_id, grant_id, scenario, budget_line, amount_cents) "
+            "VALUES (?, ?, 'attack', 'Equipment', ?)",
+            [
+                ("POS-1", "grant-alpha", -5000000),
+                ("POS-1", "grant-beta", 5010000),
+                ("REF-1", "grant-alpha", -5000000),
+                ("ZERO-1", "grant-alpha", -10000),
+                ("DUP-1", "grant-alpha", 100000),
+                ("DUP-1", "grant-beta", -100000),
+            ],
+        )
+        conn.commit()
+
+        # SQL view v_overallocated_transactions catches POS-1, REF-1, ZERO-1
+        bad_view_ids = {
+            r["tx_id"]
+            for r in conn.execute(
+                "SELECT tx_id FROM v_overallocated_transactions "
+                "WHERE scenario = 'attack'"
+            ).fetchall()
+        }
+        assert {"POS-1", "REF-1", "ZERO-1"}.issubset(bad_view_ids)
+
+        res = check_ledger(conn, scenario="attack")
+        over_errs = [
+            i
+            for i in _rule_items(res, "ledger_no_overallocated_tx")
+            if i.level == "error"
+        ]
+        assert any("POS-1" in e.message for e in over_errs)
+        assert any("REF-1" in e.message for e in over_errs)
+        assert any("ZERO-1" in e.message for e in over_errs)
+
+        excl_errs = [
+            i
+            for i in _rule_items(res, "ledger_excluded_tx_allocated")
+            if i.level == "error"
+        ]
+        assert len(excl_errs) == 1
+        assert "DUP-1" in excl_errs[0].message
+    finally:
+        conn.close()
+
+
+def test_must_fix_4_blank_dates_and_blank_tx_fund(tmp_path: Path):
+    conn = _seed_core_ledger(tmp_path)
+    try:
+        conn.execute(
+            "INSERT INTO transactions (tx_id, source, fund, period, service_date, "
+            "service_month, paid_date, status, tx_type, account, payee, "
+            "description, cost_cents, is_direct_cash, currency) VALUES "
+            "('NO-SVC', 's', 'main', '', '', '', '2026-03-01', 'PAID', 'expense', "
+            "'Equipment', 'Vendor A', 'Missing service_date', 10000, 1, 'USD'),"
+            "('NO-PAID', 's', 'main', '', '2026-03-01', '2026-03', '', 'PAID', 'expense', "
+            "'Equipment', 'Vendor A', 'Missing paid_date', 10000, 1, 'USD'),"
+            "('NO-FUND', 's', '', '', '2026-03-01', '2026-03', '2026-03-01', 'PAID', "
+            "'expense', 'Equipment', 'Vendor A', 'Blank fund', 10000, 1, 'USD')"
+        )
+        conn.executemany(
+            "INSERT INTO allocations (tx_id, grant_id, scenario, budget_line, "
+            "amount_cents, window_exception, fund_exception) "
+            "VALUES (?, 'grant-alpha', 'default', 'Equipment', 10000, ?, ?)",
+            [
+                ("NO-SVC", "", ""),
+                ("NO-PAID", "", ""),
+                ("NO-FUND", "", ""),
+            ],
+        )
+        conn.commit()
+
+        res = check_ledger(conn)
+        win_errs = [
+            i
+            for i in _rule_items(res, "ledger_window_compliance")
+            if i.level == "error"
+        ]
+        assert len(win_errs) == 2
+        assert any("NO-SVC" in e.message for e in win_errs)
+        assert any(
+            "NO-PAID" in e.message and e.citation == "2 CFR 200.344(b)"
+            for e in win_errs
+        )
+
+        fund_errs = [
+            i
+            for i in _rule_items(res, "ledger_fund_isolation")
+            if i.level == "error"
+        ]
+        assert len(fund_errs) == 1
+        assert "NO-FUND" in fund_errs[0].message
+
+        # window_exception downgrades missing-date errors to warnings.
+        conn.execute(
+            "UPDATE allocations SET window_exception = 'Approved archive estimate' "
+            "WHERE tx_id IN ('NO-SVC', 'NO-PAID')"
+        )
+        conn.commit()
+        res_exc = check_ledger(conn)
+        assert all(
+            i.level == "warning"
+            for i in _rule_items(res_exc, "ledger_window_compliance")
+        )
+    finally:
+        conn.close()
+
+
+def test_must_fix_5_opencollective_debit_credit_and_camelcase(tmp_path: Path):
+    conn = init_db(":memory:")
+    try:
+        oc_csv = tmp_path / "oc_v2.csv"
+        oc_csv.write_text(
+            "transactionId,effectiveDate,incurredAt,paidAt,type,kind,"
+            "oppositeAccountName,description,netAmount,currency,status,tags\n"
+            "5001,2026-02-10T10:00:00Z,2026-02-08,2026-02-10,DEBIT,EXPENSE,"
+            "Cloud Vendor Co,Server hosting,-2500.00,USD,PAID,hosting\n"
+            "5002,2026-02-12T10:00:00Z,,2026-02-12,CREDIT,CONTRIBUTION,"
+            "Foundation Alpha,Grant deposit,50000.00,USD,PAID,grant\n"
+            "5003,2026-02-14T10:00:00Z,2026-02-13,2026-02-14,CREDIT,EXPENSE,"
+            "Cloud Vendor Co,Billing refund,100.00,USD,PAID,hosting\n",
+            encoding="utf-8",
+        )
+        import_transactions_csv(
+            conn,
+            oc_csv,
+            preset="opencollective",
+            source_name="oc_v2",
+            fund="main",
+        )
+        rows = {
+            r["tx_id"]: r
+            for r in conn.execute("SELECT * FROM transactions").fetchall()
+        }
+        # DEBIT expense converted to positive direct-cash cost
+        assert rows["OC-5001"]["cost_cents"] == 250000
+        assert rows["OC-5001"]["tx_type"] == "expense"
+        assert rows["OC-5001"]["is_direct_cash"] == 1
+        assert rows["OC-5001"]["service_date"] == "2026-02-08"
+        assert rows["OC-5001"]["payee"] == "Cloud Vendor Co"
+        # CREDIT contribution marked as non-direct-cash income (excluded from unassigned cash)
+        assert rows["OC-5002"]["tx_type"] == "income"
+        assert rows["OC-5002"]["is_direct_cash"] == 0
+        # CREDIT expense refund converted to negative direct-cash expense
+        assert rows["OC-5003"]["cost_cents"] == -10000
+        assert rows["OC-5003"]["tx_type"] == "expense"
+        assert rows["OC-5003"]["is_direct_cash"] == 1
+
+        unassigned = unassigned_report(conn)
+        # Only OC-5001 (+$2,500) + OC-5003 (-$100) = $2,400 direct cash (NOT +$50k donation!)
+        assert sum(r["total_cost_cents"] for r in unassigned) == 240000
+    finally:
+        conn.close()
+
+
+def test_must_fix_6_beancount_open_date_and_noncash_accruals(tmp_path: Path):
+    conn = _seed_core_ledger(tmp_path)
+    try:
+        tx_csv = tmp_path / "bc_edge.csv"
+        tx_csv.write_text(
+            "tx_id,service_date,paid_date,status,tx_type,account,payee,"
+            "description,amount,is_direct_cash\n"
+            # Blank service_date, earlier paid_date 2025-11-01!
+            "EARLY-1,,2025-11-01,PAID,expense,Supplies,Vendor A,Early deposit,500.00,1\n"
+            # Normal later tx
+            "LATE-1,2026-02-15,2026-02-15,PAID,expense,Supplies,Vendor B,Later item,1000.00,1\n"
+            # Non-cash direct expense accrual (e.g. accrued legal/audit fee)
+            "ACCR-1,2026-03-01,2026-03-01,ACCRUED,accrual,Audit,Auditor Co,Accrued audit,2000.00,0\n",
+            encoding="utf-8",
+        )
+        import_transactions_csv(
+            conn, tx_csv, preset="canonical", source_name="bc_src", fund="main"
+        )
+        alloc_yml = tmp_path / "bc_alloc.yaml"
+        alloc_yml.write_text(
+            yaml.safe_dump(
+                [
+                    {
+                        "tx_id": "LATE-1",
+                        "grant_id": "grant-alpha",
+                        "budget_line": "Personnel",
+                        "amount": "1000.00",
+                    },
+                    {
+                        "tx_id": "ACCR-1",
+                        "grant_id": "grant-alpha",
+                        "budget_line": "Personnel",
+                        "tier": "direct",
+                        "amount": "2000.00",
+                    },
+                    {
+                        "grant_id": "grant-alpha",
+                        "tier": "indirect",
+                        "budget_line": "Indirect Costs",
+                        "amount": "300.00",
+                    },
+                ]
+            ),
+            encoding="utf-8",
+        )
+        import_allocations(conn, alloc_yml)
+
+        bc_path = export_beancount(conn, tmp_path / "edge.beancount")
+        bc_text = bc_path.read_text(encoding="utf-8")
+
+        # Every open directive must be <= earliest transaction date (2025-11-01)
+        open_dates = re.findall(r"^(\d{4}-\d{2}-\d{2}) open ", bc_text, re.M)
+        tx_dates = re.findall(r"^(\d{4}-\d{2}-\d{2}) [*!] ", bc_text, re.M)
+        assert open_dates and tx_dates
+        assert min(open_dates) == "2025-11-01"
+        assert max(open_dates) <= min(tx_dates)
+
+        # Non-cash direct accrual uses Liabilities:AccruedExpenses, NOT Income:IndirectRecovery
+        assert "Liabilities:AccruedExpenses" in bc_text
+        assert "Income:IndirectRecovery:Grant-Alpha" in bc_text
+        accr_block = [
+            b for b in bc_text.split("\n\n") if 'tx_id: "ACCR-1"' in b
+        ][0]
+        assert "Liabilities:AccruedExpenses" in accr_block
+        assert "Income:IndirectRecovery" not in accr_block
+
+        balances = _parse_beancount_balances(bc_text)
+        assert len(balances) == 4
+        assert all(bal == Decimal("0.00") for _, bal in balances)
+    finally:
+        conn.close()
+
+
+def test_must_fix_7_exclusion_chains_and_cycles(tmp_path: Path):
+    conn = _seed_core_ledger(tmp_path)
+    try:
+        tx_csv = tmp_path / "chain.csv"
+        tx_csv.write_text(
+            "tx_id,service_date,paid_date,status,tx_type,account,payee,description,amount\n"
+            "TX-A,2026-01-10,2026-01-10,PAID,expense,Cloud,Vendor A,Copy A,100.00\n"
+            "TX-B,2026-01-10,2026-01-10,PAID,expense,Cloud,Vendor A,Copy B,100.00\n"
+            "TX-C,2026-01-10,2026-01-10,PAID,expense,Cloud,Vendor A,Copy C,100.00\n",
+            encoding="utf-8",
+        )
+        import_transactions_csv(
+            conn, tx_csv, preset="canonical", source_name="c"
+        )
+
+        # Mutual cycle in one batch rejected
+        with pytest.raises(LedgerError, match="Exclusion chain/cycle"):
+            import_exclusions(
+                conn,
+                [
+                    {"tx_id": "TX-A", "duplicate_of": "TX-B"},
+                    {"tx_id": "TX-B", "duplicate_of": "TX-A"},
+                ],
+            )
+
+        # Valid single exclusion: TX-B -> TX-A
+        import_exclusions(conn, [{"tx_id": "TX-B", "duplicate_of": "TX-A"}])
+
+        # Chaining TX-C -> TX-B (excluded) rejected
+        with pytest.raises(LedgerError, match="Exclusion chain/cycle"):
+            import_exclusions(
+                conn, [{"tx_id": "TX-C", "duplicate_of": "TX-B"}]
+            )
+
+        # Excluding TX-A (already referenced as canonical by TX-B) rejected
+        with pytest.raises(LedgerError, match="Exclusion chain/cycle"):
+            import_exclusions(
+                conn, [{"tx_id": "TX-A", "duplicate_of": "TX-C"}]
+            )
+
+        # Direct SQL tampering creating a mutual cycle caught by check_ledger
+        conn.execute(
+            "INSERT INTO excluded_transactions (tx_id, duplicate_of, reason) "
+            "VALUES ('TX-A', 'TX-B', 'tampered cycle')"
+        )
+        conn.commit()
+        res = check_ledger(conn)
+        chain_errs = _rule_items(res, "ledger_exclusion_chain")
+        assert len(chain_errs) == 2
+        assert all(e.level == "error" for e in chain_errs)
+    finally:
+        conn.close()
+
+
+def test_must_fix_8_multicurrency_grouping(tmp_path: Path):
+    db_path = tmp_path / "multicur.db"
+    conn = init_db(db_path)
+    try:
+        grants_yml = tmp_path / "mc_grants.yaml"
+        grants_yml.write_text(
+            yaml.safe_dump(
+                {
+                    "grants": [
+                        {
+                            "grant_id": "g-usd",
+                            "name": "US Program",
+                            "fund": "us",
+                            "start_date": "2026-01-01",
+                            "end_date": "2026-12-31",
+                            "award": "50000.00",
+                            "currency": "USD",
+                        },
+                        {
+                            "grant_id": "g-gbp",
+                            "name": "UK Program",
+                            "fund": "uk",
+                            "start_date": "2026-01-01",
+                            "end_date": "2026-12-31",
+                            "award": "40000.00",
+                            "currency": "GBP",
+                        },
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        import_grants_yaml(conn, grants_yml)
+
+        tx_csv = tmp_path / "mc_tx.csv"
+        tx_csv.write_text(
+            "tx_id,service_date,paid_date,status,tx_type,account,payee,"
+            "description,amount,fund,currency\n"
+            "U1,2026-01-31,2026-01-31,PAID,payroll,Payroll,Ada Lovelace,US pay,10000.00,us,USD\n"
+            "G1,2026-01-31,2026-01-31,PAID,payroll,Payroll,Ada Lovelace,UK pay,8000.00,uk,GBP\n",
+            encoding="utf-8",
+        )
+        import_transactions_csv(
+            conn, tx_csv, preset="canonical", source_name="mc"
+        )
+
+        a1 = tmp_path / "mc_a1.yaml"
+        a1.write_text(
+            yaml.safe_dump(
+                {
+                    "scenario": "s1",
+                    "allocations": [
+                        {
+                            "tx_id": "U1",
+                            "grant_id": "g-usd",
+                            "budget_line": "Personnel",
+                            "amount": "5000.00",
+                        },
+                        {
+                            "tx_id": "G1",
+                            "grant_id": "g-gbp",
+                            "budget_line": "Personnel",
+                            "amount": "4000.00",
+                        },
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        a2 = tmp_path / "mc_a2.yaml"
+        a2.write_text(
+            yaml.safe_dump(
+                {
+                    "scenario": "s2",
+                    "allocations": [
+                        {
+                            "tx_id": "U1",
+                            "grant_id": "g-usd",
+                            "budget_line": "Personnel",
+                            "amount": "8000.00",
+                        },
+                        {
+                            "tx_id": "G1",
+                            "grant_id": "g-gbp",
+                            "budget_line": "Personnel",
+                            "amount": "6000.00",
+                        },
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        import_allocations(conn, a1)
+        import_allocations(conn, a2)
+
+        assert check_ledger(conn).errors == 0
+
+        # Unassigned report separates USD and GBP
+        unassigned = unassigned_report(conn, scenario="s1")
+        assert {r["currency"] for r in unassigned} == {"USD", "GBP"}
+
+        # FTE keeps USD and GBP payroll rows separate per currency
+        fte = person_effort_matrix(conn, scenario="s1")
+        assert len(fte) == 2
+        assert {
+            (p["payee"], p["currency"], p["payroll_cents"]) for p in fte
+        } == {
+            ("Ada Lovelace", "USD", 1000000),
+            ("Ada Lovelace", "GBP", 800000),
+        }
+
+        # Scenario diff reports totals_by_currency without mixing USD + GBP
+        diff = scenario_diff(conn, "s1", "s2")
+        assert diff["totals"]["heterogeneous_currencies"] is True
+        assert diff["totals"]["delta_total_cents"] is None
+        assert diff["totals_by_currency"]["USD"]["delta_total_cents"] == 300000
+        assert diff["totals_by_currency"]["GBP"]["delta_total_cents"] == 200000
+    finally:
+        conn.close()
+
+    # CLI unassigned & diff render per-currency totals cleanly
+    runner = CliRunner()
+    res_u = runner.invoke(
+        main,
+        ["ledger", "unassigned", "--db", str(db_path), "--scenario", "s1"],
+    )
+    assert res_u.exit_code == 0
+    assert "Total (USD)" in res_u.output
+    assert "Total (GBP)" in res_u.output
+
+    res_d = runner.invoke(
+        main, ["ledger", "diff", "s1", "s2", "--db", str(db_path)]
+    )
+    assert res_d.exit_code == 0
+    assert "Total (USD)" in res_d.output
+    assert "Total (GBP)" in res_d.output
+
+
+def test_should_fix_all_six_improvements(tmp_path: Path):
+    runner = CliRunner()
+
+    # SF #2: dollars_to_cents handles $(450.00), USD (450.00), rejects (-12.50)
+    assert dollars_to_cents("$(450.00)") == -45000
+    assert dollars_to_cents("USD (450.00)") == -45000
+    assert dollars_to_cents("($450.00)") == -45000
+    for bad in ("(-12.50)", "--12.50", "-(12.50)", "-$(450.00)"):
+        with pytest.raises(LedgerError):
+            dollars_to_cents(bad)
+
+    # SF #6: default 0600 on init/import-grants/import + --no-private opt-out
+    priv_db = tmp_path / "default_priv.db"
+    res_init = runner.invoke(main, ["ledger", "init", str(priv_db)])
+    assert res_init.exit_code == 0
+    assert stat.S_IMODE(priv_db.stat().st_mode) == 0o600
+
+    # SF #1 + #3: auto_indirect matches declared F&A budget line, clears stale
+    # auto_indirect when direct drops to 0, updates IND-* metadata on grant edit,
+    # validates tier, keeps explicit tier='direct' on "Indirect Calorimetry",
+    # supports payroll_w2 in indirect_base='personnel', warns on unexcluded Equipment
+    grants_yml = tmp_path / "sf_grants.yaml"
+    grants_yml.write_text(
+        yaml.safe_dump(
+            {
+                "grants": [
+                    {
+                        "grant_id": "g-fa",
+                        "name": "F&A Grant",
+                        "fund": "main",
+                        "start_date": "2026-01-01",
+                        "end_date": "2026-06-30",
+                        "award": "100000.00",
+                        "indirect_rate": 0.15,
+                        "indirect_base": "mtdc",
+                        "auto_indirect": True,
+                        "budget_lines": {
+                            "Indirect Calorimetry": {"budget": "10000.00"},
+                            "Equipment": {"budget": "10000.00"},
+                            "F&A": {"budget": "5000.00"},
+                        },
+                    },
+                    {
+                        "grant_id": "g-w2",
+                        "name": "Personnel W2 Base",
+                        "fund": "main",
+                        "start_date": "2026-01-01",
+                        "end_date": "2026-12-31",
+                        "award": "50000.00",
+                        "indirect_rate": 0.10,
+                        "indirect_base": "personnel",
+                        "auto_indirect": True,
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        runner.invoke(
+            main,
+            ["ledger", "import-grants", str(grants_yml), "--db", str(priv_db)],
+        ).exit_code
+        == 0
+    )
+
+    # SF #4: QuickBooks CSV with 3-line preamble + unpaid Bill
+    qbo_csv = tmp_path / "qbo_preamble.csv"
+    qbo_csv.write_text(
+        "Example Nonprofit Inc\n"
+        "Transaction Detail by Account\n"
+        "January - March 2026\n"
+        "\n"
+        "Date,Transaction Type,Name,Memo/Description,Account,Amount,A/P Paid\n"
+        "01/31/2026,Payroll,ada  lovelace,Month-end payroll accrual,Payroll,5000.00,\n"
+        "02/05/2026,Bill,Lab Hardware Inc,Unpaid equipment invoice,Equipment,2000.00,Unpaid\n"
+        "02/06/2026,Expense,Sensor Corp,\x1b[31mCalorimeter\x1b[0m,Lab,1000.00,\n",
+        encoding="utf-8",
+    )
+    # SF #6: explicit --expected-total mismatch exits 1!
+    res_mismatch = runner.invoke(
+        main,
+        [
+            "ledger",
+            "import",
+            str(qbo_csv),
+            "--preset",
+            "quickbooks",
+            "--source",
+            "qbo_p",
+            "--fund",
+            "main",
+            "--expected-total",
+            "9999.00",
+            "--db",
+            str(priv_db),
+        ],
+    )
+    assert res_mismatch.exit_code == 1
+    assert "MISMATCH" in res_mismatch.output
+
+    # Re-import without --expected-total -> UNVERIFIED, exit 0
+    res_unv = runner.invoke(
+        main,
+        [
+            "ledger",
+            "import",
+            str(qbo_csv),
+            "--preset",
+            "quickbooks",
+            "--source",
+            "qbo_p",
+            "--fund",
+            "main",
+            "--db",
+            str(priv_db),
+        ],
+    )
+    assert res_unv.exit_code == 0
+    assert "UNVERIFIED" in res_unv.output
+
+    # SF #5: Rippling arrears payday 10d after QBO accrual (0d service_date diff!)
+    # + normalized payee ("Ada Lovelace" vs "ada  lovelace") + payroll_w2 row
+    rip_csv = tmp_path / "rip_arrears.csv"
+    rip_csv.write_text(
+        "Employee,Start date,End date,Pay date,Total employer cost\n"
+        "Ada Lovelace,2026-01-16,2026-01-31,2026-02-10,5000.00\n",
+        encoding="utf-8",
+    )
+    assert (
+        runner.invoke(
+            main,
+            [
+                "ledger",
+                "import",
+                str(rip_csv),
+                "--preset",
+                "rippling",
+                "--source",
+                "rip_p",
+                "--fund",
+                "main",
+                "--expected-total",
+                "5000.00",
+                "--db",
+                str(priv_db),
+            ],
+        ).exit_code
+        == 0
+    )
+
+    # Canonical payroll_w2 row + malformed cost_cents error handling (SF #2)
+    bad_canon = tmp_path / "bad_int.csv"
+    bad_canon.write_text(
+        "tx_id,service_date,cost_cents\nX1,2026-01-01,not-an-int\n",
+        encoding="utf-8",
+    )
+    res_bad_int = runner.invoke(
+        main,
+        ["ledger", "import", str(bad_canon), "--db", str(priv_db)],
+    )
+    assert res_bad_int.exit_code == 2
+    assert "Traceback" not in res_bad_int.output
+
+    w2_csv = tmp_path / "w2.csv"
+    w2_csv.write_text(
+        "tx_id,service_date,paid_date,status,tx_type,account,payee,description,amount\n"
+        "W2-1,2026-02-15,2026-02-15,PAID,payroll_w2,Payroll,Grace Hopper,W2 salary,4000.00\n",
+        encoding="utf-8",
+    )
+    assert (
+        runner.invoke(
+            main,
+            [
+                "ledger",
+                "import",
+                str(w2_csv),
+                "--source",
+                "w2_src",
+                "--fund",
+                "main",
+                "--expected-total",
+                "4000.00",
+                "--db",
+                str(priv_db),
+            ],
+        ).exit_code
+        == 0
+    )
+
+    # SF #3: invalid tier rejected cleanly
+    bad_tier = tmp_path / "bad_tier.yaml"
+    bad_tier.write_text(
+        yaml.safe_dump(
+            [
+                {
+                    "tx_id": "QB-qbo-p-0003",
+                    "grant_id": "g-fa",
+                    "tier": "indrect",
+                    "amount": "100.00",
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    res_tier = runner.invoke(
+        main, ["ledger", "allocate", str(bad_tier), "--db", str(priv_db)]
+    )
+    assert res_tier.exit_code == 2
+    assert "invalid tier" in res_tier.output
+
+    # Allocate explicit tier="direct" on "Indirect Calorimetry" + unexcluded Equipment + W2-1
+    alloc_ok = tmp_path / "sf_alloc.yaml"
+    alloc_ok.write_text(
+        yaml.safe_dump(
+            [
+                {
+                    "tx_id": "QB-qbo-p-0003",
+                    "grant_id": "g-fa",
+                    "budget_line": "Indirect Calorimetry",
+                    "tier": "direct",
+                    "amount": "1000.00",
+                },
+                {
+                    "tx_id": "QB-qbo-p-0002",
+                    "grant_id": "g-fa",
+                    "budget_line": "Equipment",
+                    "tier": "direct",
+                    "amount": "2000.00",
+                },
+                {
+                    "tx_id": "W2-1",
+                    "grant_id": "g-w2",
+                    "budget_line": "Personnel",
+                    "amount": "4000.00",
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+    # SF #1: running allocate TWICE idempotently does NOT duplicate rows!
+    assert (
+        runner.invoke(
+            main, ["ledger", "allocate", str(alloc_ok), "--db", str(priv_db)]
+        ).exit_code
+        == 0
+    )
+    assert (
+        runner.invoke(
+            main, ["ledger", "allocate", str(alloc_ok), "--db", str(priv_db)]
+        ).exit_code
+        == 0
+    )
+
+    conn = init_db(priv_db)
+    try:
+        # Idempotent allocate: direct on g-fa is $3,000 (not $6,000!),
+        # auto_indirect landed on declared "F&A" line ($450 = 15% of $3,000),
+        # and g-w2 auto_indirect picked up payroll_w2 ($400 = 10% of $4,000)!
+        burn = {r["grant_id"]: r for r in grant_burn_report(conn)}
+        assert burn["g-fa"]["direct_cents"] == 300000
+        assert burn["g-fa"]["indirect_cents"] == 45000
+        assert burn["g-w2"]["indirect_cents"] == 40000
+
+        fa_summary = grant_category_summary(conn, "g-fa")
+        fa_lines = {c["budget_line"]: c for c in fa_summary["categories"]}
+        assert fa_lines["Indirect Calorimetry"]["tier"] == "direct"
+        assert fa_lines["Indirect Calorimetry"]["amount_cents"] == 100000
+        assert fa_lines["F&A"]["amount_cents"] == 45000
+
+        # Check flags:
+        # - QBO unpaid Bill (QB-qbo-p-0002) -> ledger_unpaid_allocations warning
+        # - QBO accrual vs Rippling arrears payday (0d service_date diff) -> ledger_cross_source_duplicates warning
+        # - Unexcluded Equipment under MTDC -> ledger_mtdc_exclusion_review warning
+        res_chk = check_ledger(conn)
+        assert any(
+            i.level == "warning" and "QB-qbo-p-0002" in i.message
+            for i in _rule_items(res_chk, "ledger_unpaid_allocations")
+        )
+        assert any(
+            i.level == "warning" and "QB-qbo-p-0001" in i.message
+            for i in _rule_items(res_chk, "ledger_cross_source_duplicates")
+        )
+        assert any(
+            i.level == "warning" and "Equipment" in i.message
+            for i in _rule_items(res_chk, "ledger_mtdc_exclusion_review")
+        )
+
+        # Normalized payee merges "Ada Lovelace" + "ada  lovelace" in FTE
+        fte_names = [p["payee"] for p in person_effort_matrix(conn)]
+        assert len(fte_names) == 2  # Ada (merged!) + Grace (W2)
+
+        # SF #1: Updating grant end_date propagates to IND-g-fa-default via ON CONFLICT DO UPDATE,
+        # and emptying allocations deletes stale auto_indirect rows!
+        grants_updated = tmp_path / "sf_grants_v2.yaml"
+        grants_updated.write_text(
+            yaml.safe_dump(
+                {
+                    "grants": [
+                        {
+                            "grant_id": "g-fa",
+                            "name": "F&A Grant",
+                            "fund": "main",
+                            "start_date": "2026-01-01",
+                            "end_date": "2026-12-31",
+                            "award": "100000.00",
+                            "indirect_rate": 0.15,
+                            "indirect_base": "mtdc",
+                            "auto_indirect": True,
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        import_grants_yaml(conn, grants_updated)
+        import_allocations(conn, alloc_ok)
+        ind_date = conn.execute(
+            "SELECT service_date FROM transactions "
+            "WHERE tx_id = 'IND-g-fa-default'"
+        ).fetchone()["service_date"]
+        assert ind_date == "2026-12-31"
+
+        # Zero direct spend on g-fa clears stale auto_indirect!
+        empty_alloc = tmp_path / "empty_alloc.yaml"
+        empty_alloc.write_text(
+            yaml.safe_dump(
+                [
+                    {
+                        "tx_id": "W2-1",
+                        "grant_id": "g-w2",
+                        "budget_line": "Personnel",
+                        "amount": "4000.00",
+                    }
+                ]
+            ),
+            encoding="utf-8",
+        )
+        import_allocations(conn, empty_alloc)
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM allocations WHERE grant_id = 'g-fa'"
+            ).fetchone()[0]
+            == 0
+        )
+    finally:
+        conn.close()
+
+    # SF #6: hostile ANSI escape sequence in CSV is escaped in Rich CLI output
+    res_check_cli = runner.invoke(
+        main, ["ledger", "check", "--db", str(priv_db)]
+    )
+    assert "\x1b[" not in res_check_cli.output

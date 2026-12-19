@@ -50,22 +50,40 @@ def dollars_to_cents(value: MoneyInput) -> int:
         raw = value.strip()
         if not raw:
             raise LedgerError("Monetary value cannot be empty.")
-        negative = False
-        if raw.startswith("(") and raw.endswith(")"):
-            negative = True
-            raw = raw[1:-1].strip()
+        has_minus = False
         if raw.startswith("-"):
-            negative = not negative
+            has_minus = True
             raw = raw[1:].strip()
         elif raw.startswith("+"):
             raw = raw[1:].strip()
         raw = _CURRENCY_PREFIX_RE.sub("", raw).strip()
         raw = raw.lstrip(_CURRENCY_SYMBOLS).strip()
-        if raw.startswith("-"):
-            negative = not negative
+        if raw.startswith("(") and raw.endswith(")"):
+            if has_minus:
+                raise LedgerError(
+                    f"Double negation in monetary value: {value!r}"
+                )
+            has_minus = True
+            raw = raw[1:-1].strip()
+            raw = _CURRENCY_PREFIX_RE.sub("", raw).strip()
+            raw = raw.lstrip(_CURRENCY_SYMBOLS).strip()
+            if raw.startswith("-"):
+                raise LedgerError(
+                    f"Double negation in monetary value: {value!r}"
+                )
+            if raw.startswith("+"):
+                raw = raw[1:].strip()
+        elif raw.startswith("-"):
+            if has_minus:
+                raise LedgerError(
+                    f"Double negation in monetary value: {value!r}"
+                )
+            has_minus = True
+            raw = raw[1:].strip()
+        elif raw.startswith("+"):
             raw = raw[1:].strip()
         raw = raw.replace(",", "")
-        if not raw:
+        if not raw or "(" in raw or ")" in raw or raw.startswith("-"):
             raise LedgerError(f"Invalid monetary value: {value!r}")
         try:
             dec = Decimal(raw)
@@ -73,7 +91,7 @@ def dollars_to_cents(value: MoneyInput) -> int:
             raise LedgerError(f"Invalid monetary value: {value!r}") from exc
         if not dec.is_finite():
             raise LedgerError(f"Monetary value must be finite: {value!r}")
-        if negative:
+        if has_minus:
             dec = -dec
     else:
         raise LedgerError(
@@ -104,9 +122,25 @@ def format_dollars(cents: int, *, currency: str = "USD") -> str:
     return f"{sign}{prefix}{abs_amount:,.2f}"
 
 
+def is_indirect_allocation(tier: str, budget_line: str) -> bool:
+    """Return True if an allocation row represents indirect (F&A) costs.
+
+    Explicit ``tier == 'indirect'`` is always indirect; explicit
+    ``tier == 'direct'`` is always direct (so lines like
+    ``Indirect Calorimetry`` are not misclassified). Legacy/blank tiers
+    fall back to checking whether ``budget_line`` starts with ``indirect``.
+    """
+    t = (tier or "").strip().lower()
+    if t == "indirect":
+        return True
+    if t == "direct":
+        return False
+    return (budget_line or "").strip().lower().startswith("indirect")
+
+
 def percent_of_cents(numerator: int, denominator: int) -> float:
     """Compute percentage (0..100+) rounded half-up to 2 decimal places."""
-    if denominator == 0:
+    if denominator <= 0:
         return 0.0
     pct = (
         Decimal(numerator) * Decimal("100") / Decimal(denominator)
@@ -306,62 +340,114 @@ FROM allocations
 GROUP BY tx_id, scenario;
 
 CREATE VIEW IF NOT EXISTS v_overallocated_transactions AS
+WITH tx_bounds AS (
+    SELECT
+        tx_id,
+        scenario,
+        SUM(amount_cents) AS allocated_cents,
+        MIN(amount_cents) AS min_alloc_cents,
+        MAX(amount_cents) AS max_alloc_cents,
+        SUM(ABS(amount_cents)) AS abs_allocated_cents
+    FROM allocations
+    GROUP BY tx_id, scenario
+)
 SELECT
-    a.tx_id,
-    a.scenario,
+    b.tx_id,
+    b.scenario,
     t.payee,
     t.service_date,
     t.cost_cents,
-    a.allocated_cents,
-    (a.allocated_cents - t.cost_cents) AS excess_cents
-FROM v_tx_alloc_by_scenario a
-JOIN transactions t ON t.tx_id = a.tx_id
-WHERE t.cost_cents > 0
-  AND a.allocated_cents > t.cost_cents;
+    b.allocated_cents,
+    CASE
+        WHEN t.is_direct_cash = 1 AND t.cost_cents > 0
+        THEN (b.allocated_cents - t.cost_cents)
+        WHEN t.is_direct_cash = 1 AND t.cost_cents < 0
+        THEN (t.cost_cents - b.allocated_cents)
+        ELSE b.allocated_cents
+    END AS excess_cents
+FROM tx_bounds b
+JOIN transactions t ON t.tx_id = b.tx_id
+WHERE (
+    t.is_direct_cash = 1
+    AND t.cost_cents > 0
+    AND (b.min_alloc_cents < 0 OR b.allocated_cents > t.cost_cents)
+)
+   OR (t.is_direct_cash = 0 AND b.min_alloc_cents < 0)
+   OR (
+    t.is_direct_cash = 1
+    AND t.cost_cents < 0
+    AND (
+        b.max_alloc_cents > 0
+        OR b.min_alloc_cents < t.cost_cents
+        OR b.allocated_cents < t.cost_cents
+    )
+)
+   OR (
+    t.is_direct_cash = 1
+    AND t.cost_cents = 0
+    AND b.abs_allocated_cents > 0
+);
 
 CREATE VIEW IF NOT EXISTS v_person_month_audit AS
 WITH payroll_runs AS (
     SELECT
-        payee,
+        lower(trim(payee)) AS payee_key,
+        MIN(payee) AS payee,
         service_month,
+        upper(COALESCE(NULLIF(trim(currency), ''), 'USD')) AS currency,
         SUM(cost_cents) AS payroll_cents
     FROM transactions
     WHERE lower(tx_type) IN ('payroll', 'payroll_w2', 'payroll_1099')
-      AND cost_cents > 0
-      AND payee != ''
+      AND cost_cents != 0
+      AND trim(payee) != ''
       AND service_month != ''
       AND tx_id NOT IN (SELECT tx_id FROM excluded_transactions)
-    GROUP BY payee, service_month
+    GROUP BY lower(trim(payee)), service_month,
+             upper(COALESCE(NULLIF(trim(currency), ''), 'USD'))
 ),
 scenarios AS (
     SELECT DISTINCT scenario FROM allocations
 ),
 alloc_runs AS (
     SELECT
-        t.payee,
+        lower(trim(t.payee)) AS payee_key,
         t.service_month,
+        upper(COALESCE(NULLIF(trim(t.currency), ''), 'USD')) AS currency,
         a.scenario,
         SUM(a.amount_cents) AS allocated_cents
     FROM allocations a
     JOIN transactions t ON t.tx_id = a.tx_id
     WHERE lower(t.tx_type) IN ('payroll', 'payroll_w2', 'payroll_1099')
-      AND t.cost_cents > 0
+      AND t.cost_cents != 0
+      AND trim(t.payee) != ''
+      AND t.service_month != ''
       AND t.tx_id NOT IN (SELECT tx_id FROM excluded_transactions)
-    GROUP BY t.payee, t.service_month, a.scenario
+    GROUP BY lower(trim(t.payee)), t.service_month,
+             upper(COALESCE(NULLIF(trim(t.currency), ''), 'USD')),
+             a.scenario
 )
 SELECT
     p.payee,
     p.service_month,
+    p.currency,
     s.scenario,
     p.payroll_cents,
     COALESCE(a.allocated_cents, 0) AS allocated_cents,
-    ROUND(COALESCE(a.allocated_cents, 0) * 100.0 / p.payroll_cents, 2)
-        AS pct_allocated
+    CASE
+        WHEN p.payroll_cents > 0
+        THEN ROUND(
+            COALESCE(a.allocated_cents, 0) * 100.0 / p.payroll_cents, 2
+        )
+        WHEN COALESCE(a.allocated_cents, 0) > 0
+        THEN 999999.99
+        ELSE 0.0
+    END AS pct_allocated
 FROM payroll_runs p
 CROSS JOIN scenarios s
 LEFT JOIN alloc_runs a
-    ON a.payee = p.payee
+    ON a.payee_key = p.payee_key
    AND a.service_month = p.service_month
+   AND a.currency = p.currency
    AND a.scenario = s.scenario;
 
 CREATE VIEW IF NOT EXISTS v_grant_burn AS
@@ -377,7 +463,10 @@ grant_allocs AS (
         SUM(
             CASE
                 WHEN lower(a.tier) = 'indirect'
-                  OR lower(a.budget_line) LIKE 'indirect%'
+                  OR (
+                      lower(a.tier) != 'direct'
+                      AND lower(a.budget_line) LIKE 'indirect%'
+                  )
                 THEN 0
                 ELSE a.amount_cents
             END
@@ -385,16 +474,22 @@ grant_allocs AS (
         SUM(
             CASE
                 WHEN lower(a.tier) = 'indirect'
-                  OR lower(a.budget_line) LIKE 'indirect%'
+                  OR (
+                      lower(a.tier) != 'direct'
+                      AND lower(a.budget_line) LIKE 'indirect%'
+                  )
                 THEN a.amount_cents
                 ELSE 0
             END
         ) AS indirect_cents,
         SUM(
             CASE
-                WHEN (
-                    lower(a.tier) != 'indirect'
-                    AND lower(a.budget_line) NOT LIKE 'indirect%'
+                WHEN NOT (
+                    lower(a.tier) = 'indirect'
+                    OR (
+                        lower(a.tier) != 'direct'
+                        AND lower(a.budget_line) LIKE 'indirect%'
+                    )
                 )
                 AND (
                     a.mtdc_excluded = 1
@@ -443,6 +538,7 @@ SELECT
     t.fund,
     t.period,
     t.tx_type,
+    upper(COALESCE(NULLIF(trim(t.currency), ''), 'USD')) AS currency,
     COUNT(*) AS tx_count,
     SUM(t.cost_cents) AS total_cost_cents,
     SUM(COALESCE(a.allocated_cents, 0)) AS allocated_cents,
@@ -454,7 +550,8 @@ LEFT JOIN v_tx_alloc_by_scenario a
    AND a.scenario = s.scenario
 WHERE t.is_direct_cash = 1
   AND t.tx_id NOT IN (SELECT tx_id FROM excluded_transactions)
-GROUP BY s.scenario, t.fund, t.period, t.tx_type;
+GROUP BY s.scenario, t.fund, t.period, t.tx_type,
+         upper(COALESCE(NULLIF(trim(t.currency), ''), 'USD'));
 """
 
 
@@ -552,6 +649,11 @@ def query_unassigned_for_scenario(
         if has_table(conn, "excluded_transactions")
         else ""
     )
+    cur_expr = (
+        "upper(COALESCE(NULLIF(trim(t.currency), ''), 'USD'))"
+        if has_column(conn, "transactions", "currency")
+        else "'USD'"
+    )
     sql = f"""
     WITH tx_alloc AS (
         SELECT tx_id, SUM(amount_cents) AS allocated_cents
@@ -564,6 +666,7 @@ def query_unassigned_for_scenario(
         t.fund,
         t.period,
         t.tx_type,
+        {cur_expr} AS currency,
         COUNT(*) AS tx_count,
         SUM(t.cost_cents) AS total_cost_cents,
         SUM(COALESCE(a.allocated_cents, 0)) AS allocated_cents,
@@ -572,7 +675,7 @@ def query_unassigned_for_scenario(
     LEFT JOIN tx_alloc a ON a.tx_id = t.tx_id
     WHERE t.is_direct_cash = 1
       {exclude_clause}
-    GROUP BY t.fund, t.period, t.tx_type
-    ORDER BY t.fund, t.period, t.tx_type
+    GROUP BY t.fund, t.period, t.tx_type, {cur_expr}
+    ORDER BY {cur_expr}, t.fund, t.period, t.tx_type
     """
     return conn.execute(sql, (scenario, scenario)).fetchall()

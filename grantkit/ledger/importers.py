@@ -38,10 +38,44 @@ from .schema import (
     SourceTieout,
     TransactionRow,
     dollars_to_cents,
+    has_table,
     init_db,
 )
 
 VALID_PRESETS = ("canonical", "quickbooks", "rippling", "opencollective")
+VALID_ALLOCATION_TIERS = frozenset({"direct", "indirect"})
+_INDIRECT_LINE_ALIASES = frozenset(
+    {
+        "indirect",
+        "indirect costs",
+        "f&a",
+        "overhead",
+        "facilities and administrative",
+    }
+)
+_QBO_DATE_HEADERS = frozenset({"date", "transaction date", "txn date"})
+_QBO_DATA_HEADERS = frozenset(
+    {
+        "transaction type",
+        "type",
+        "name",
+        "payee",
+        "vendor",
+        "amount",
+        "debit",
+        "credit",
+        "account",
+        "split",
+    }
+)
+_OC_INFLOW_KINDS = frozenset(
+    {
+        "CONTRIBUTION",
+        "ADDED_FUNDS",
+        "HOST_FEE_SHARE",
+        "PAYMENT_PROCESSOR_COVER",
+    }
+)
 _SLUG_RE = re.compile(r"[^a-zA-Z0-9]+")
 _PERIOD_SPLIT_RE = re.compile(r"\s+(?:-|–|—|to)\s+|\.\.")
 _ISO_PREFIX_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})")
@@ -112,6 +146,17 @@ def _parse_strict_iso_date(value: Any, *, field_name: str) -> str:
     except ValueError as exc:
         raise LedgerError(
             f"Invalid {field_name} {value!r}: expected valid calendar date."
+        ) from exc
+
+
+def _parse_int(value: Any, *, field_name: str) -> int:
+    if isinstance(value, bool):
+        raise LedgerError(f"{field_name} cannot be a boolean.")
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError) as exc:
+        raise LedgerError(
+            f"Invalid integer for {field_name}: {value!r}"
         ) from exc
 
 
@@ -455,8 +500,47 @@ def _ci_row(raw_row: dict[Optional[str], Optional[str]]) -> dict[str, str]:
         if key is None:
             continue
         norm_key = " ".join(key.strip().lower().split())
+        if not norm_key:
+            continue
         out[norm_key] = (val or "").strip()
     return out
+
+
+def _read_csv_ci_rows(csv_path: Path, preset: str) -> list[dict[str, str]]:
+    """Read CSV rows with case-insensitive headers (skipping QBO preamble)."""
+    with csv_path.open("r", encoding="utf-8-sig", newline="") as handle:
+        if preset == "quickbooks":
+            all_rows = list(csv.reader(handle))
+            if not all_rows:
+                raise LedgerError(f"CSV file has no header row: {csv_path}")
+            header_idx = 0
+            for idx, cells in enumerate(all_rows):
+                norm_cells = {
+                    " ".join(c.strip().lower().split())
+                    for c in cells
+                    if c and c.strip()
+                }
+                if (norm_cells & _QBO_DATE_HEADERS) and (
+                    norm_cells & _QBO_DATA_HEADERS
+                ):
+                    header_idx = idx
+                    break
+            headers = all_rows[header_idx]
+            if not any(h.strip() for h in headers):
+                raise LedgerError(f"CSV file has no header row: {csv_path}")
+            out: list[dict[str, str]] = []
+            for data_row in all_rows[header_idx + 1 :]:
+                mapped: dict[Optional[str], Optional[str]] = {}
+                for col_idx, col_name in enumerate(headers):
+                    val = data_row[col_idx] if col_idx < len(data_row) else ""
+                    mapped[col_name] = val
+                out.append(_ci_row(mapped))
+            return out
+
+        reader = csv.DictReader(handle)
+        if not reader.fieldnames:
+            raise LedgerError(f"CSV file has no header row: {csv_path}")
+        return [_ci_row(r) for r in reader]
 
 
 def _pick(row: dict[str, str], *candidates: str) -> str:
@@ -491,7 +575,10 @@ def _parse_canonical_rows(
             service_date[:7] if service_date else paid_date[:7]
         )
         if _pick(row, "cost_cents") != "":
-            cost_cents = int(_pick(row, "cost_cents"))
+            cost_cents = _parse_int(
+                _pick(row, "cost_cents"),
+                field_name=f"Canonical CSV row {idx} ('{tx_id}').cost_cents",
+            )
         else:
             amt = _pick(row, "amount")
             if amt == "":
@@ -552,13 +639,27 @@ def _map_qbo_tx_type(raw_type: str) -> str:
     return lower
 
 
-def _map_qbo_status(raw_status: str) -> str:
+def _map_qbo_status(
+    raw_status: str, *, raw_type: str = "", ap_paid: str = ""
+) -> tuple[str, bool]:
+    """Return ``(status, is_paid_date_confirmed)`` for a QBO row."""
     upper = raw_status.strip().upper()
-    if not upper:
-        return "PAID"
-    if upper in ("R", "C", "RECONCILED", "CLEARED"):
-        return "CLEARED"
-    return upper
+    if upper:
+        if upper in ("R", "C", "RECONCILED", "CLEARED"):
+            return "CLEARED", True
+        if upper in ("UNPAID", "OPEN", "PENDING", "DUE"):
+            return upper, False
+        return upper, True
+
+    ap_lower = ap_paid.strip().lower()
+    if ap_lower in ("unpaid", "no", "false", "open"):
+        return "UNPAID", False
+    if ap_lower in ("paid", "yes", "true"):
+        return "PAID", True
+
+    if raw_type.strip().lower() == "bill":
+        return "UNPAID", False
+    return "PAID", True
 
 
 def _parse_quickbooks_rows(
@@ -605,7 +706,12 @@ def _parse_quickbooks_rows(
             cost_cents = debit_c - credit_c
 
         tx_id = _pick(row, "tx_id") or f"QB-{slug}-{row_seq:04d}"
-        status = _map_qbo_status(_pick(row, "status", "clr"))
+        status, has_paid_date = _map_qbo_status(
+            _pick(row, "status", "clr"),
+            raw_type=raw_type,
+            ap_paid=_pick(row, "a/p paid", "ap paid", "paid status"),
+        )
+        paid_date = parsed_date if has_paid_date else ""
         currency = (_pick(row, "currency") or "USD").upper()
         meta: dict[str, str] = {}
         if raw_type:
@@ -627,7 +733,7 @@ def _parse_quickbooks_rows(
                 period=period,
                 service_date=parsed_date,
                 service_month=parsed_date[:7] if parsed_date else "",
-                paid_date=parsed_date,
+                paid_date=paid_date,
                 status=status,
                 tx_type=_map_qbo_tx_type(raw_type),
                 account=account,
@@ -779,7 +885,14 @@ def _parse_opencollective_rows(
     for idx, row in enumerate(rows, start=1):
         if not any(row.values()):
             continue
-        raw_id = _pick(row, "expense id", "id", "transaction id")
+        raw_id = _pick(
+            row,
+            "expense id",
+            "expenseid",
+            "transaction id",
+            "transactionid",
+            "id",
+        )
         if raw_id:
             tx_id = (
                 raw_id if raw_id.upper().startswith("OC-") else f"OC-{raw_id}"
@@ -788,39 +901,83 @@ def _parse_opencollective_rows(
             tx_id = f"OC-{slug}-{idx:04d}"
 
         incurred = _parse_date(
-            _pick(row, "incurred at", "service_date"),
+            _pick(row, "incurred at", "incurredat", "service_date"),
             field_name="Incurred At",
         )
         created = _parse_date(
-            _pick(row, "date", "createdat", "created at", "paid at"),
+            _pick(
+                row,
+                "effective date",
+                "effectivedate",
+                "date",
+                "createdat",
+                "created at",
+                "paid at",
+                "paidat",
+            ),
             field_name="Date",
         )
         service_date = incurred or created
         paid_date = (
-            _parse_date(_pick(row, "paid at"), field_name="Paid At")
+            _parse_date(_pick(row, "paid at", "paidat"), field_name="Paid At")
             or created
             or service_date
         )
         service_month = service_date[:7] if service_date else ""
 
         payee = _pick(
-            row, "payee", "account", "opposite account", "vendor", "name"
+            row,
+            "payee",
+            "opposite account name",
+            "oppositeaccountname",
+            "opposite account",
+            "oppositeaccount",
+            "account name",
+            "accountname",
+            "account",
+            "vendor",
+            "name",
         )
         description = _pick(row, "description", "memo")
-        raw_amount = _pick(row, "amount", "net amount")
+        raw_amount = _pick(row, "net amount", "netamount", "amount")
         if raw_amount == "":
             raise LedgerError(
                 f"OpenCollective CSV row {idx} ('{tx_id}') missing 'Amount'."
             )
-        cost_cents = dollars_to_cents(raw_amount)
+        raw_cents = dollars_to_cents(raw_amount)
+        oc_type = _pick(row, "type").upper()
+        oc_kind = _pick(row, "kind").upper()
+
+        is_direct_cash = 1
+        explicit_tx_type = _pick(row, "tx_type").lower()
+        if oc_type == "DEBIT":
+            # OpenCollective Transactions CSV records outgoing expenses as
+            # negative DEBIT rows; convert to positive expense cost_cents.
+            cost_cents = -raw_cents if raw_cents < 0 else raw_cents
+            tx_type = explicit_tx_type or "expense"
+        elif oc_type == "CREDIT" or oc_kind in _OC_INFLOW_KINDS:
+            if oc_kind == "EXPENSE":
+                cost_cents = -abs(raw_cents)
+                tx_type = explicit_tx_type or "expense"
+            else:
+                cost_cents = raw_cents
+                tx_type = explicit_tx_type or "income"
+                is_direct_cash = 0
+        else:
+            cost_cents = raw_cents
+            tx_type = explicit_tx_type or "expense"
+
         status = (_pick(row, "status") or "PAID").upper()
         tags = _pick(row, "tags")
         account = tags.split(",")[0].strip() if tags else "OpenCollective"
         currency = (_pick(row, "currency") or "USD").upper()
-        tx_type = (_pick(row, "tx_type") or "expense").lower()
         meta: dict[str, Any] = {}
         if tags:
             meta["tags"] = [t.strip() for t in tags.split(",") if t.strip()]
+        if oc_type:
+            meta["oc_type"] = oc_type
+        if oc_kind:
+            meta["oc_kind"] = oc_kind
 
         out.append(
             TransactionRow(
@@ -837,7 +994,7 @@ def _parse_opencollective_rows(
                 payee=payee,
                 description=description,
                 cost_cents=cost_cents,
-                is_direct_cash=1,
+                is_direct_cash=is_direct_cash,
                 currency=currency,
                 metadata_json=json.dumps(meta, sort_keys=True),
             )
@@ -874,11 +1031,7 @@ def import_transactions_csv(
     source_sha256 = hashlib.sha256(raw_bytes).hexdigest()
     src = (source_name or csv_path.stem).strip() or csv_path.stem
 
-    with csv_path.open("r", encoding="utf-8-sig", newline="") as handle:
-        reader = csv.DictReader(handle)
-        if not reader.fieldnames:
-            raise LedgerError(f"CSV file has no header row: {csv_path}")
-        ci_rows = [_ci_row(r) for r in reader]
+    ci_rows = _read_csv_ci_rows(csv_path, preset_norm)
 
     if preset_norm == "canonical":
         tx_rows = _parse_canonical_rows(
@@ -895,6 +1048,42 @@ def import_transactions_csv(
     else:
         tx_rows = _parse_opencollective_rows(
             ci_rows, source=src, fund=fund, period=period
+        )
+
+    # Guard 1: reject duplicate tx_ids within a single CSV file.
+    seen_tx_ids: set[str] = set()
+    for tx in tx_rows:
+        if tx.tx_id in seen_tx_ids:
+            raise LedgerError(
+                f"Duplicate tx_id '{tx.tx_id}' in CSV '{csv_path.name}' "
+                f"(source '{src}'); every row must have a unique tx_id."
+            )
+        seen_tx_ids.add(tx.tx_id)
+
+    # Guard 2: reject tx_ids already owned by a different source in the DB.
+    for tx in tx_rows:
+        owner = conn.execute(
+            "SELECT source FROM transactions WHERE tx_id = ?", (tx.tx_id,)
+        ).fetchone()
+        if owner is not None and str(owner["source"]) != src:
+            raise LedgerError(
+                f"tx_id '{tx.tx_id}' from source '{src}' collides with an "
+                f"existing transaction owned by source '{owner['source']}'."
+            )
+
+    # Guard 3: when re-importing an existing source, remove stale rows no
+    # longer present in the CSV without cascading surviving rows.
+    existing_src_ids = {
+        str(r["tx_id"])
+        for r in conn.execute(
+            "SELECT tx_id FROM transactions WHERE source = ?", (src,)
+        ).fetchall()
+    }
+    stale_ids = sorted(existing_src_ids - seen_tx_ids)
+    for stale_id in stale_ids:
+        conn.execute(
+            "DELETE FROM transactions WHERE tx_id = ? AND source = ?",
+            (stale_id, src),
         )
 
     for tx in tx_rows:
@@ -943,13 +1132,14 @@ def import_transactions_csv(
         )
 
     ingested_cents = sum(tx.cost_cents for tx in tx_rows)
-    expected_cents = (
-        ingested_cents
-        if expected_total is None
-        else dollars_to_cents(expected_total)
-    )
-    diff_cents = ingested_cents - expected_cents
-    status = "OK" if diff_cents == 0 else "MISMATCH"
+    if expected_total is None:
+        expected_cents = ingested_cents
+        diff_cents = 0
+        status = "UNVERIFIED"
+    else:
+        expected_cents = dollars_to_cents(expected_total)
+        diff_cents = ingested_cents - expected_cents
+        status = "OK" if diff_cents == 0 else "MISMATCH"
     tieout = SourceTieout(
         source_name=src,
         expected_cents=expected_cents,
@@ -1020,7 +1210,8 @@ def import_exclusions(
     else:
         entries = source
 
-    count = 0
+    parsed_batch: list[tuple[str, str, str]] = []
+    batch_tx_ids: set[str] = set()
     for idx, entry in enumerate(entries):
         if not isinstance(entry, dict):
             raise LedgerError(f"dedup[{idx}] must be a mapping.")
@@ -1047,6 +1238,27 @@ def import_exclusions(
                     f"duplicate_of '{dup_of}'."
                 )
         reason = str(entry.get("reason") or "").strip()
+        parsed_batch.append((tx_id, dup_of, reason))
+        batch_tx_ids.add(tx_id)
+
+    # Reject exclusion chains and mutual cycles across existing DB + batch.
+    existing_rows = conn.execute(
+        "SELECT tx_id, duplicate_of FROM excluded_transactions"
+    ).fetchall()
+    effective_map: dict[str, str] = {
+        str(r["tx_id"]): str(r["duplicate_of"] or "") for r in existing_rows
+    }
+    for tx_id, dup_of, _ in parsed_batch:
+        effective_map[tx_id] = dup_of
+    all_excluded = set(effective_map)
+    for tx_id, dup_of in effective_map.items():
+        if dup_of and dup_of in all_excluded:
+            raise LedgerError(
+                f"Exclusion chain/cycle detected: '{tx_id}' references "
+                f"excluded transaction '{dup_of}' as duplicate_of."
+            )
+
+    for tx_id, dup_of, reason in parsed_batch:
         conn.execute(
             """
             INSERT INTO excluded_transactions (tx_id, duplicate_of, reason)
@@ -1057,9 +1269,8 @@ def import_exclusions(
             """,
             (tx_id, dup_of, reason),
         )
-        count += 1
     conn.commit()
-    return count
+    return len(parsed_batch)
 
 
 # -- Allocation importer ------------------------------------------------
@@ -1071,11 +1282,6 @@ def _ensure_synthetic_indirect_tx(
     grant_row: sqlite3.Row,
     scenario: str,
 ) -> None:
-    existing = conn.execute(
-        "SELECT 1 FROM transactions WHERE tx_id = ?", (tx_id,)
-    ).fetchone()
-    if existing is not None:
-        return
     svc_date = str(grant_row["end_date"] or grant_row["start_date"] or "")
     svc_month = svc_date[:7] if svc_date else ""
     payee = str(grant_row["funder"] or grant_row["name"] or "Indirect")
@@ -1086,6 +1292,15 @@ def _ensure_synthetic_indirect_tx(
             paid_date, status, tx_type, account, payee, description,
             cost_cents, is_direct_cash, currency, metadata_json
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(tx_id) DO UPDATE SET
+            fund = excluded.fund,
+            service_date = excluded.service_date,
+            service_month = excluded.service_month,
+            paid_date = excluded.paid_date,
+            payee = excluded.payee,
+            description = excluded.description,
+            currency = excluded.currency,
+            metadata_json = excluded.metadata_json
         """,
         (
             tx_id,
@@ -1115,6 +1330,25 @@ def _ensure_synthetic_indirect_tx(
     )
 
 
+def _resolve_indirect_budget_line(
+    conn: sqlite3.Connection, grant_id: str
+) -> str:
+    """Use a grant's declared indirect budget line name if present."""
+    if not has_table(conn, "grant_budget_lines"):
+        return "Indirect Costs"
+    rows = conn.execute(
+        "SELECT budget_line FROM grant_budget_lines WHERE grant_id = ? "
+        "ORDER BY rowid",
+        (grant_id,),
+    ).fetchall()
+    for row in rows:
+        name = str(row["budget_line"]).strip()
+        lower = name.lower()
+        if lower.startswith("indirect") or lower in _INDIRECT_LINE_ALIASES:
+            return name
+    return "Indirect Costs"
+
+
 def _apply_auto_indirect(
     conn: sqlite3.Connection,
     scenarios: set[str],
@@ -1137,6 +1371,17 @@ def _apply_auto_indirect(
             ) == 1 or gid in explicit_auto_grants.get(scen, set())
             if not want_auto:
                 continue
+            # Always clear prior auto_indirect rows first so zeroed/credited
+            # direct spend never leaves stale positive indirect behind.
+            conn.execute(
+                """
+                DELETE FROM allocations
+                WHERE grant_id = ?
+                  AND scenario = ?
+                  AND note = ?
+                """,
+                (gid, scen, _AUTO_INDIRECT_NOTE),
+            )
             # Do not double-add if manual/explicit indirect allocations exist.
             manual_ind = conn.execute(
                 """
@@ -1146,7 +1391,10 @@ def _apply_auto_indirect(
                   AND scenario = ?
                   AND (
                       lower(tier) = 'indirect'
-                      OR lower(budget_line) LIKE 'indirect%'
+                      OR (
+                          lower(tier) != 'direct'
+                          AND lower(budget_line) LIKE 'indirect%'
+                      )
                   )
                   AND note != ?
                 """,
@@ -1166,16 +1414,7 @@ def _apply_auto_indirect(
 
             tx_id = f"IND-{gid}-{scen}"
             _ensure_synthetic_indirect_tx(conn, tx_id, grow, scen)
-            conn.execute(
-                """
-                DELETE FROM allocations
-                WHERE grant_id = ?
-                  AND scenario = ?
-                  AND tx_id = ?
-                  AND note = ?
-                """,
-                (gid, scen, tx_id, _AUTO_INDIRECT_NOTE),
-            )
+            ind_line = _resolve_indirect_budget_line(conn, gid)
             conn.execute(
                 """
                 INSERT INTO allocations (
@@ -1187,7 +1426,7 @@ def _apply_auto_indirect(
                     tx_id,
                     gid,
                     scen,
-                    "Indirect Costs",
+                    ind_line,
                     ind_cents,
                     "indirect",
                     0,
@@ -1199,6 +1438,41 @@ def _apply_auto_indirect(
     return added
 
 
+def _validate_allocation_amount_bounds(
+    *,
+    idx: int,
+    tx_id: str,
+    cost_cents: int,
+    is_direct_cash: bool,
+    amount_cents: int,
+) -> None:
+    if is_direct_cash and cost_cents > 0:
+        if amount_cents < 0:
+            raise LedgerError(
+                f"allocations[{idx}] on positive tx '{tx_id}' cannot have "
+                f"negative amount ({amount_cents} cents)."
+            )
+    elif not is_direct_cash:
+        if amount_cents < 0:
+            raise LedgerError(
+                f"allocations[{idx}] on non-cash tx '{tx_id}' cannot have "
+                f"negative amount ({amount_cents} cents)."
+            )
+    elif is_direct_cash and cost_cents < 0:
+        if amount_cents > 0 or amount_cents < cost_cents:
+            raise LedgerError(
+                f"allocations[{idx}] on negative refund tx '{tx_id}' "
+                f"(cost {cost_cents} cents) must be between {cost_cents} "
+                f"and 0 cents (got {amount_cents})."
+            )
+    elif is_direct_cash and cost_cents == 0:
+        if amount_cents != 0:
+            raise LedgerError(
+                f"allocations[{idx}] on zero-cost direct-cash tx '{tx_id}' "
+                f"must be 0 cents (got {amount_cents})."
+            )
+
+
 def import_allocations_data(
     conn: sqlite3.Connection,
     entries: list[dict[str, Any]],
@@ -1206,11 +1480,18 @@ def import_allocations_data(
     default_scenario: str = "default",
     auto_indirect_all: bool = False,
     auto_indirect_grants: Optional[list[str]] = None,
+    replace: bool = True,
 ) -> int:
-    """Insert allocation rows from parsed dicts and refresh auto-indirect."""
-    inserted = 0
+    """Insert allocation rows from parsed dicts and refresh auto-indirect.
+
+    When ``replace=True`` (the default for idempotent imports), existing
+    allocations in every scenario touched by ``entries`` are atomically
+    replaced. Pass ``replace=False`` to append into an existing scenario.
+    """
     touched_scenarios: set[str] = set()
     explicit_auto: dict[str, set[str]] = {}
+    prepared_rows: list[tuple[Any, ...]] = []
+    synthetic_txs: list[tuple[str, sqlite3.Row, str]] = []
 
     if auto_indirect_all:
         all_gids = {
@@ -1250,51 +1531,67 @@ def import_allocations_data(
 
         budget_line = str(entry.get("budget_line") or "").strip()
         raw_tier = str(entry.get("tier") or "").strip().lower()
-        if not raw_tier:
-            tier = (
-                "indirect"
-                if budget_line.lower().startswith("indirect")
-                else "direct"
-            )
-        else:
+        if raw_tier:
+            if raw_tier not in VALID_ALLOCATION_TIERS:
+                raise LedgerError(
+                    f"allocations[{idx}] invalid tier {raw_tier!r}; "
+                    "expected 'direct' or 'indirect'."
+                )
             tier = raw_tier
-        is_indirect = tier == "indirect" or budget_line.lower().startswith(
-            "indirect"
-        )
+            is_indirect = tier == "indirect"
+        else:
+            is_indirect = budget_line.lower().startswith("indirect")
+            tier = "indirect" if is_indirect else "direct"
         if is_indirect and not budget_line:
-            budget_line = "Indirect Costs"
+            budget_line = _resolve_indirect_budget_line(conn, grant_id)
 
         tx_id = str(entry.get("tx_id") or "").strip()
         if is_indirect:
             if not tx_id:
                 tx_id = f"IND-{grant_id}-{scenario}"
-            _ensure_synthetic_indirect_tx(conn, tx_id, grant_row, scenario)
+            existing_tx = conn.execute(
+                "SELECT tx_id, source, cost_cents, is_direct_cash "
+                "FROM transactions WHERE tx_id = ?",
+                (tx_id,),
+            ).fetchone()
+            if existing_tx is None or str(existing_tx["source"]) == (
+                "indirect_accrual"
+            ):
+                synthetic_txs.append((tx_id, grant_row, scenario))
+                tx_cost_cents = 0
+                tx_is_direct_cash = False
+            else:
+                tx_cost_cents = int(existing_tx["cost_cents"])
+                tx_is_direct_cash = (
+                    int(existing_tx["is_direct_cash"] or 0) == 1
+                )
         else:
             if not tx_id:
                 raise LedgerError(
                     f"allocations[{idx}] for grant '{grant_id}' is missing "
                     "'tx_id'."
                 )
-
-        tx_row = conn.execute(
-            "SELECT tx_id, cost_cents FROM transactions WHERE tx_id = ?",
-            (tx_id,),
-        ).fetchone()
-        if tx_row is None:
-            raise LedgerError(
-                f"allocations[{idx}] references unknown transaction '{tx_id}'."
-            )
+            tx_row = conn.execute(
+                "SELECT tx_id, cost_cents, is_direct_cash "
+                "FROM transactions WHERE tx_id = ?",
+                (tx_id,),
+            ).fetchone()
+            if tx_row is None:
+                raise LedgerError(
+                    f"allocations[{idx}] references unknown transaction "
+                    f"'{tx_id}'."
+                )
+            tx_cost_cents = int(tx_row["cost_cents"])
+            tx_is_direct_cash = int(tx_row["is_direct_cash"] or 0) == 1
 
         raw_cents = entry.get("amount_cents")
         raw_amount = entry.get("amount")
         raw_pct = entry.get("pct")
 
         if raw_cents is not None and str(raw_cents).strip() != "":
-            if isinstance(raw_cents, bool):
-                raise LedgerError(
-                    f"allocations[{idx}].amount_cents cannot be a boolean."
-                )
-            amount_cents = int(raw_cents)
+            amount_cents = _parse_int(
+                raw_cents, field_name=f"allocations[{idx}].amount_cents"
+            )
         elif raw_amount is not None and str(raw_amount).strip() != "":
             amount_cents = dollars_to_cents(raw_amount)
         elif raw_pct is not None and str(raw_pct).strip() != "":
@@ -1318,10 +1615,9 @@ def import_allocations_data(
                     f"allocations[{idx}] pct must be between 0 and 100 "
                     f"(got {raw_pct!r})."
                 )
-            base_cents = int(tx_row["cost_cents"])
             amount_cents = int(
                 (
-                    Decimal(base_cents) * pct_dec / Decimal("100")
+                    Decimal(tx_cost_cents) * pct_dec / Decimal("100")
                 ).to_integral_value(rounding=ROUND_HALF_UP)
             )
         else:
@@ -1330,20 +1626,21 @@ def import_allocations_data(
                 "'amount_cents', 'pct', or 'auto_indirect: true'."
             )
 
+        _validate_allocation_amount_bounds(
+            idx=idx,
+            tx_id=tx_id,
+            cost_cents=tx_cost_cents,
+            is_direct_cash=tx_is_direct_cash,
+            amount_cents=amount_cents,
+        )
+
         mtdc_excluded = _parse_bool(entry.get("mtdc_excluded"), default=False)
         rule_cite = str(entry.get("rule_cite") or "").strip()
         window_exception = str(entry.get("window_exception") or "").strip()
         fund_exception = str(entry.get("fund_exception") or "").strip()
         note = str(entry.get("note") or "").strip()
 
-        conn.execute(
-            """
-            INSERT INTO allocations (
-                tx_id, grant_id, scenario, budget_line, amount_cents,
-                tier, mtdc_excluded, rule_cite, window_exception,
-                fund_exception, note
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
+        prepared_rows.append(
             (
                 tx_id,
                 grant_id,
@@ -1356,10 +1653,28 @@ def import_allocations_data(
                 window_exception,
                 fund_exception,
                 note,
-            ),
+            )
         )
-        inserted += 1
 
+    # All validation succeeded; now mutate atomically.
+    if replace:
+        for scen in sorted(touched_scenarios):
+            conn.execute("DELETE FROM allocations WHERE scenario = ?", (scen,))
+    for tx_id, grow, scen in synthetic_txs:
+        _ensure_synthetic_indirect_tx(conn, tx_id, grow, scen)
+    for params in prepared_rows:
+        conn.execute(
+            """
+            INSERT INTO allocations (
+                tx_id, grant_id, scenario, budget_line, amount_cents,
+                tier, mtdc_excluded, rule_cite, window_exception,
+                fund_exception, note
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            params,
+        )
+
+    inserted = len(prepared_rows)
     inserted += _apply_auto_indirect(conn, touched_scenarios, explicit_auto)
     conn.commit()
     return inserted
@@ -1370,6 +1685,7 @@ def import_allocations(
     path: Path,
     *,
     default_scenario: str = "default",
+    replace: bool = True,
 ) -> int:
     """Import allocations from a YAML or CSV file."""
     alloc_path = Path(path)
@@ -1386,7 +1702,7 @@ def import_allocations(
                 )
             rows = [_ci_row(r) for r in reader if any((r or {}).values())]
         return import_allocations_data(
-            conn, rows, default_scenario=default_scenario
+            conn, rows, default_scenario=default_scenario, replace=replace
         )
 
     if suffix in (".yaml", ".yml"):
@@ -1419,6 +1735,7 @@ def import_allocations(
             default_scenario=scen,
             auto_indirect_all=auto_all,
             auto_indirect_grants=auto_list,
+            replace=replace,
         )
 
     raise LedgerError(
@@ -1434,11 +1751,13 @@ def build_ledger_from_yaml(
     config_path: Path,
     output_db: Optional[Path] = None,
     *,
-    private: bool = False,
+    private: Optional[bool] = None,
 ) -> tuple[Path, CheckResult]:
     """Compile a declarative ``ledger.yaml`` into a fresh atomic SQLite DB.
 
-    Returns ``(db_path, CheckResult)``.
+    Defaults to owner-only ``0o600`` permissions unless ``private=False`` or
+    ``ledger.private: false`` is explicitly requested. Returns
+    ``(db_path, CheckResult)``.
     """
     cfg_path = Path(config_path)
     if cfg_path.is_dir():
@@ -1459,9 +1778,12 @@ def build_ledger_from_yaml(
     else:
         target_db = (base_dir / "ledger.db").resolve()
 
-    is_private = bool(
-        private or _parse_bool(ledger_meta.get("private"), default=False)
-    )
+    if private is not None:
+        is_private = bool(private)
+    elif "private" in ledger_meta and ledger_meta["private"] is not None:
+        is_private = _parse_bool(ledger_meta["private"], default=True)
+    else:
+        is_private = True
     target_db.parent.mkdir(parents=True, exist_ok=True)
 
     fd, tmp_name = tempfile.mkstemp(
@@ -1489,16 +1811,32 @@ def build_ledger_from_yaml(
         elif grants_cfg is not None:
             raise LedgerError("'grants' must be a file path or list.")
 
-        # 2. Sources
+        # 2. Sources (reject duplicate resolved source names)
         sources_cfg = raw.get("sources") or []
         if not isinstance(sources_cfg, list):
             raise LedgerError("'sources' must be a list.")
+        seen_source_names: set[str] = set()
         for idx, src in enumerate(sources_cfg):
             if not isinstance(src, dict):
                 raise LedgerError(f"sources[{idx}] must be a mapping.")
             if not src.get("path"):
                 raise LedgerError(f"sources[{idx}] is missing 'path'.")
             src_path = (base_dir / str(src["path"])).resolve()
+            explicit_name = str(
+                src.get("source")
+                or src.get("source_name")
+                or src.get("name")
+                or ""
+            ).strip()
+            resolved_name = explicit_name or src_path.stem
+            if resolved_name in seen_source_names:
+                raise LedgerError(
+                    f"Duplicate source name '{resolved_name}' in "
+                    f"{cfg_path.name} (sources[{idx}]); set a unique "
+                    "'source:' name on each source entry."
+                )
+            seen_source_names.add(resolved_name)
+
             exp_raw = src.get("expected_total")
             expected_dec: Optional[Decimal] = None
             if exp_raw is not None and str(exp_raw).strip() != "":
@@ -1509,15 +1847,7 @@ def build_ledger_from_yaml(
                 conn,
                 src_path,
                 preset=str(src.get("preset") or "canonical"),
-                source_name=(
-                    str(
-                        src.get("source")
-                        or src.get("source_name")
-                        or src.get("name")
-                        or ""
-                    ).strip()
-                    or None
-                ),
+                source_name=resolved_name,
                 fund=str(src.get("fund") or "general"),
                 period=str(src.get("period") or ""),
                 expected_total=expected_dec,
@@ -1544,15 +1874,19 @@ def build_ledger_from_yaml(
         elif dedup_cfg is not None and not isinstance(dedup_cfg, list):
             raise LedgerError("'dedup' must be a path or list.")
 
-        # 4. Allocations
+        # 4. Allocations (fresh DB -> replace=False so multi-file scenarios merge)
         allocs_cfg = raw.get("allocations") or []
         if isinstance(allocs_cfg, str):
-            import_allocations(conn, (base_dir / allocs_cfg).resolve())
+            import_allocations(
+                conn, (base_dir / allocs_cfg).resolve(), replace=False
+            )
         elif isinstance(allocs_cfg, list):
             inline_entries: list[dict[str, Any]] = []
             for idx, item in enumerate(allocs_cfg):
                 if isinstance(item, str):
-                    import_allocations(conn, (base_dir / item).resolve())
+                    import_allocations(
+                        conn, (base_dir / item).resolve(), replace=False
+                    )
                 elif isinstance(item, dict) and "path" in item:
                     import_allocations(
                         conn,
@@ -1560,6 +1894,7 @@ def build_ledger_from_yaml(
                         default_scenario=str(
                             item.get("scenario") or "default"
                         ),
+                        replace=False,
                     )
                 elif isinstance(item, dict):
                     inline_entries.append(item)
@@ -1568,7 +1903,7 @@ def build_ledger_from_yaml(
                         f"allocations[{idx}] must be a file path or mapping."
                     )
             if inline_entries:
-                import_allocations_data(conn, inline_entries)
+                import_allocations_data(conn, inline_entries, replace=False)
         else:
             raise LedgerError("'allocations' must be a file path or list.")
 

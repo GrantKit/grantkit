@@ -14,15 +14,28 @@ from decimal import ROUND_HALF_UP, Decimal
 from typing import Optional
 
 from ..core.checks import CheckItem, CheckResult
-from .schema import format_dollars, has_column, has_table
+from .schema import (
+    format_dollars,
+    has_column,
+    has_table,
+    is_indirect_allocation,
+)
 
 SETTLED_STATUSES = frozenset({"PAID", "CLEARED", "SETTLED"})
+PAYROLL_TX_TYPES = frozenset({"payroll", "payroll_w2", "payroll_1099"})
 _PERSONNEL_LINE_KEYWORDS = (
     "personnel",
     "salary",
     "salaries",
     "fringe",
     "wage",
+)
+_MTDC_EXCLUDED_LINE_KEYWORDS = (
+    "equipment",
+    "capital",
+    "participant support",
+    "space rental",
+    "tuition",
 )
 _PAYEE_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 
@@ -97,17 +110,18 @@ def compute_grant_indirect_base(
     personnel_cents = 0
 
     for row in rows:
-        tier = str(row["tier"] or "").lower()
-        line = str(row["budget_line"] or "").lower()
-        if tier == "indirect" or line.startswith("indirect"):
+        tier = str(row["tier"] or "")
+        line = str(row["budget_line"] or "")
+        if is_indirect_allocation(tier, line):
             continue
         amt = int(row["amount_cents"])
         direct_cents += amt
         if int(row["alloc_mtdc_excl"] or 0) or int(row["gbl_mtdc_excl"] or 0):
             mtdc_excluded_cents += amt
         tx_type = str(row["tx_type"] or "").lower()
-        if tx_type == "payroll" or any(
-            kw in line for kw in _PERSONNEL_LINE_KEYWORDS
+        line_lower = line.lower()
+        if tx_type in PAYROLL_TX_TYPES or any(
+            kw in line_lower for kw in _PERSONNEL_LINE_KEYWORDS
         ):
             personnel_cents += amt
 
@@ -135,9 +149,11 @@ def check_ledger(
     items += _check_source_tieouts(conn)
     items += _check_no_overallocated_tx(conn, scenario)
     items += _check_excluded_tx_not_allocated(conn, scenario)
+    items += _check_exclusion_chains(conn)
     items += _check_person_month_cap(conn, scenario)
     items += _check_grant_award_cap(conn, scenario)
     items += _check_indirect_cap(conn, scenario)
+    items += _check_mtdc_exclusion_review(conn, scenario)
     items += _check_window_compliance(conn, scenario)
     items += _check_fund_isolation(conn, scenario)
     items += _check_currency_match(conn, scenario)
@@ -148,17 +164,30 @@ def check_ledger(
 
 
 def _check_source_tieouts(conn: sqlite3.Connection) -> list[CheckItem]:
-    rows = conn.execute("""
+    has_sha = has_column(conn, "source_tieouts", "source_sha256")
+    has_path = has_column(conn, "source_tieouts", "source_path")
+    sha_expr = "source_sha256" if has_sha else "'' AS source_sha256"
+    path_expr = "source_path" if has_path else "'' AS source_path"
+
+    rows = conn.execute(f"""
         SELECT source_name, expected_cents, ingested_cents,
-               diff_cents, row_count, status
+               diff_cents, row_count, status, {sha_expr}, {path_expr}
         FROM source_tieouts
         ORDER BY source_name
         """).fetchall()
     errors: list[CheckItem] = []
+    unverified_count = 0
     for row in rows:
+        src = str(row["source_name"])
+        expected = int(row["expected_cents"])
+        ingested = int(row["ingested_cents"])
         diff = int(row["diff_cents"])
+        row_count = int(row["row_count"])
         status = str(row["status"])
-        if diff != 0 or status.upper() in {
+        status_upper = status.upper()
+        if status_upper == "UNVERIFIED":
+            unverified_count += 1
+        if diff != 0 or status_upper in {
             "MISMATCH",
             "ERROR",
             "FAIL",
@@ -168,24 +197,63 @@ def _check_source_tieouts(conn: sqlite3.Connection) -> list[CheckItem]:
                 CheckItem(
                     level="error",
                     rule="ledger_source_tieout",
-                    section=str(row["source_name"]),
+                    section=src,
                     message=(
-                        f"Source '{row['source_name']}' tie-out mismatch: "
-                        f"ingested {format_dollars(int(row['ingested_cents']))}"
-                        f" vs expected "
-                        f"{format_dollars(int(row['expected_cents']))} "
+                        f"Source '{src}' tie-out mismatch: "
+                        f"ingested {format_dollars(ingested)} vs expected "
+                        f"{format_dollars(expected)} "
                         f"(diff {format_dollars(diff)}, "
-                        f"{int(row['row_count'])} row(s))."
+                        f"{row_count} row(s))."
                     ),
                 )
             )
+            continue
+
+        tx_agg = conn.execute(
+            "SELECT COUNT(*) AS n, COALESCE(SUM(cost_cents), 0) AS total "
+            "FROM transactions WHERE source = ?",
+            (src,),
+        ).fetchone()
+        db_count = int(tx_agg["n"])
+        db_total = int(tx_agg["total"])
+        is_managed = bool(
+            str(row["source_sha256"] or "").strip()
+            or str(row["source_path"] or "").strip()
+        )
+        # Reconcile against transactions for all GrantKit-imported sources and
+        # for any legacy source whose source_name matches rows in transactions.
+        if db_count > 0 or is_managed:
+            expected_db_total = (
+                ingested if status_upper == "UNVERIFIED" else expected
+            )
+            if db_count != row_count or db_total != expected_db_total:
+                errors.append(
+                    CheckItem(
+                        level="error",
+                        rule="ledger_source_tieout",
+                        section=src,
+                        message=(
+                            f"Source '{src}' DB drift: transactions table has "
+                            f"{db_count} row(s) totaling "
+                            f"{format_dollars(db_total)}, but source_tieouts "
+                            f"expects {row_count} row(s) totaling "
+                            f"{format_dollars(expected_db_total)}."
+                        ),
+                    )
+                )
+
     if errors:
         return errors
-    msg = (
-        f"All {len(rows)} source(s) tie out to the cent."
-        if rows
-        else "No sources recorded in source_tieouts yet."
-    )
+    if not rows:
+        msg = "No sources recorded in source_tieouts yet."
+    elif unverified_count > 0:
+        verified = len(rows) - unverified_count
+        msg = (
+            f"All {len(rows)} source(s) reconcile with DB rows "
+            f"({verified} verified, {unverified_count} unverified)."
+        )
+    else:
+        msg = f"All {len(rows)} source(s) tie out to the cent."
     return [CheckItem(level="pass", rule="ledger_source_tieout", message=msg)]
 
 
@@ -213,7 +281,10 @@ def _check_no_overallocated_tx(
             t.cost_cents,
             t.is_direct_cash,
             {cur_expr},
-            SUM(a.amount_cents) AS allocated_cents
+            SUM(a.amount_cents) AS allocated_cents,
+            MIN(a.amount_cents) AS min_alloc_cents,
+            MAX(a.amount_cents) AS max_alloc_cents,
+            SUM(ABS(a.amount_cents)) AS abs_alloc_cents
         FROM allocations a
         JOIN transactions t ON t.tx_id = a.tx_id
         WHERE 1 = 1 {scen_filter}
@@ -227,24 +298,106 @@ def _check_no_overallocated_tx(
     for row in rows:
         cost = int(row["cost_cents"])
         alloc = int(row["allocated_cents"])
-        is_cash = int(row["is_direct_cash"])
+        min_alloc = int(row["min_alloc_cents"])
+        max_alloc = int(row["max_alloc_cents"])
+        abs_alloc = int(row["abs_alloc_cents"])
+        is_cash = int(row["is_direct_cash"]) == 1
         cur = str(row["currency"] or "USD")
-        over_positive = cost > 0 and alloc > cost
-        over_nonpositive_cash = is_cash == 1 and cost <= 0 and alloc > 0
-        if over_positive or over_nonpositive_cash:
-            excess = alloc - max(cost, 0)
+        scope = f"{row['tx_id']} ({row['scenario']})"
+
+        if is_cash and cost > 0:
+            if min_alloc < 0:
+                errors.append(
+                    CheckItem(
+                        level="error",
+                        rule="ledger_no_overallocated_tx",
+                        section=scope,
+                        message=(
+                            f"Positive transaction '{row['tx_id']}' "
+                            f"({row['payee']}, {row['service_date']}) has "
+                            f"negative allocation "
+                            f"{format_dollars(min_alloc, currency=cur)} in "
+                            f"scenario '{row['scenario']}' (sign cancellation "
+                            "is forbidden)."
+                        ),
+                    )
+                )
+            if alloc > cost:
+                excess = alloc - cost
+                errors.append(
+                    CheckItem(
+                        level="error",
+                        rule="ledger_no_overallocated_tx",
+                        section=scope,
+                        message=(
+                            f"Transaction '{row['tx_id']}' ({row['payee']}, "
+                            f"{row['service_date']}) allocated "
+                            f"{format_dollars(alloc, currency=cur)} > cost "
+                            f"{format_dollars(cost, currency=cur)} in "
+                            f"scenario '{row['scenario']}' (excess "
+                            f"{format_dollars(excess, currency=cur)})."
+                        ),
+                    )
+                )
+        elif not is_cash:
+            if min_alloc < 0:
+                errors.append(
+                    CheckItem(
+                        level="error",
+                        rule="ledger_no_overallocated_tx",
+                        section=scope,
+                        message=(
+                            f"Non-cash transaction '{row['tx_id']}' has "
+                            f"negative allocation "
+                            f"{format_dollars(min_alloc, currency=cur)} in "
+                            f"scenario '{row['scenario']}'."
+                        ),
+                    )
+                )
+        elif is_cash and cost < 0:
+            if max_alloc > 0:
+                errors.append(
+                    CheckItem(
+                        level="error",
+                        rule="ledger_no_overallocated_tx",
+                        section=scope,
+                        message=(
+                            f"Negative refund/credit transaction "
+                            f"'{row['tx_id']}' ({row['payee']}, "
+                            f"cost {format_dollars(cost, currency=cur)}) has "
+                            f"positive allocation "
+                            f"{format_dollars(max_alloc, currency=cur)} in "
+                            f"scenario '{row['scenario']}'."
+                        ),
+                    )
+                )
+            if min_alloc < cost or alloc < cost:
+                errors.append(
+                    CheckItem(
+                        level="error",
+                        rule="ledger_no_overallocated_tx",
+                        section=scope,
+                        message=(
+                            f"Negative refund/credit transaction "
+                            f"'{row['tx_id']}' ({row['payee']}, "
+                            f"cost {format_dollars(cost, currency=cur)}) "
+                            f"allocated credit "
+                            f"{format_dollars(alloc, currency=cur)} exceeds "
+                            f"refund magnitude in scenario "
+                            f"'{row['scenario']}'."
+                        ),
+                    )
+                )
+        elif is_cash and cost == 0 and abs_alloc > 0:
             errors.append(
                 CheckItem(
                     level="error",
                     rule="ledger_no_overallocated_tx",
-                    section=f"{row['tx_id']} ({row['scenario']})",
+                    section=scope,
                     message=(
-                        f"Transaction '{row['tx_id']}' ({row['payee']}, "
-                        f"{row['service_date']}) allocated "
-                        f"{format_dollars(alloc, currency=cur)} > cost "
-                        f"{format_dollars(cost, currency=cur)} in scenario "
-                        f"'{row['scenario']}' (excess "
-                        f"{format_dollars(excess, currency=cur)})."
+                        f"Zero-cost direct-cash transaction '{row['tx_id']}' "
+                        f"has non-zero allocation in scenario "
+                        f"'{row['scenario']}'."
                     ),
                 )
             )
@@ -256,7 +409,7 @@ def _check_no_overallocated_tx(
             rule="ledger_no_overallocated_tx",
             message=(
                 f"All {len(rows)} allocated transaction-scenario pair(s) "
-                "are within transaction cost."
+                "satisfy per-row sign and cost bounds."
             ),
         )
     ]
@@ -280,12 +433,13 @@ def _check_excluded_tx_not_allocated(
             a.scenario,
             e.duplicate_of,
             e.reason,
-            SUM(a.amount_cents) AS allocated_cents
+            SUM(a.amount_cents) AS allocated_cents,
+            SUM(ABS(a.amount_cents)) AS abs_allocated_cents
         FROM allocations a
         JOIN excluded_transactions e ON e.tx_id = a.tx_id
         WHERE 1 = 1 {scen_filter}
         GROUP BY a.tx_id, a.scenario
-        HAVING SUM(a.amount_cents) != 0
+        HAVING SUM(ABS(a.amount_cents)) > 0
         ORDER BY a.scenario, a.tx_id
         """,
         params,
@@ -304,13 +458,38 @@ def _check_excluded_tx_not_allocated(
                 section=f"{row['tx_id']} ({row['scenario']})",
                 message=(
                     f"Excluded duplicate transaction '{row['tx_id']}'"
-                    f"{dup_note} has "
-                    f"{format_dollars(int(row['allocated_cents']))} allocated "
+                    f"{dup_note} has non-zero allocations (net "
+                    f"{format_dollars(int(row['allocated_cents']))}, gross "
+                    f"{format_dollars(int(row['abs_allocated_cents']))}) "
                     f"in scenario '{row['scenario']}'."
                 ),
             )
         )
     return errors
+
+
+def _check_exclusion_chains(conn: sqlite3.Connection) -> list[CheckItem]:
+    if not has_table(conn, "excluded_transactions"):
+        return []
+    rows = conn.execute("""
+        SELECT e1.tx_id, e1.duplicate_of
+        FROM excluded_transactions e1
+        JOIN excluded_transactions e2 ON e2.tx_id = e1.duplicate_of
+        ORDER BY e1.tx_id
+        """).fetchall()
+    return [
+        CheckItem(
+            level="error",
+            rule="ledger_exclusion_chain",
+            section=str(row["tx_id"]),
+            message=(
+                f"Exclusion chain/cycle: '{row['tx_id']}' marks "
+                f"'{row['duplicate_of']}' as duplicate_of, but "
+                f"'{row['duplicate_of']}' is itself excluded."
+            ),
+        )
+        for row in rows
+    ]
 
 
 def _check_person_month_cap(
@@ -326,6 +505,16 @@ def _check_person_month_cap(
         if has_table(conn, "excluded_transactions")
         else ""
     )
+    cur_expr = (
+        "upper(COALESCE(NULLIF(trim(currency), ''), 'USD'))"
+        if has_column(conn, "transactions", "currency")
+        else "'USD'"
+    )
+    t_cur_expr = (
+        "upper(COALESCE(NULLIF(trim(t.currency), ''), 'USD'))"
+        if has_column(conn, "transactions", "currency")
+        else "'USD'"
+    )
 
     if scenario is not None:
         scenarios = [scenario]
@@ -338,20 +527,26 @@ def _check_person_month_cap(
         ]
 
     payroll_rows = conn.execute(f"""
-        SELECT payee, service_month, SUM(cost_cents) AS payroll_cents
+        SELECT payee, service_month, {cur_expr} AS currency, cost_cents
         FROM transactions
         WHERE lower(tx_type) IN ('payroll', 'payroll_w2', 'payroll_1099')
-          AND cost_cents > 0
-          AND payee != ''
+          AND cost_cents != 0
+          AND trim(payee) != ''
           AND service_month != ''
           {exclude_clause}
-        GROUP BY payee, service_month
-        ORDER BY payee, service_month
+        ORDER BY payee, service_month, tx_id
         """).fetchall()
-    payroll_map = {
-        (str(r["payee"]), str(r["service_month"])): int(r["payroll_cents"])
-        for r in payroll_rows
-    }
+
+    payroll_map: dict[tuple[str, str, str], int] = defaultdict(int)
+    display_name: dict[str, str] = {}
+    for row in payroll_rows:
+        raw_payee = str(row["payee"]).strip()
+        norm = normalize_payee(raw_payee)
+        if not norm:
+            continue
+        display_name.setdefault(norm, raw_payee)
+        key = (norm, str(row["service_month"]), str(row["currency"] or "USD"))
+        payroll_map[key] += int(row["cost_cents"])
 
     errors: list[CheckItem] = []
     checked = 0
@@ -361,42 +556,79 @@ def _check_person_month_cap(
             SELECT
                 t.payee,
                 t.service_month,
-                SUM(a.amount_cents) AS allocated_cents
+                {t_cur_expr} AS currency,
+                a.amount_cents
             FROM allocations a
             JOIN transactions t ON t.tx_id = a.tx_id
             WHERE a.scenario = ?
               AND lower(t.tx_type) IN ('payroll', 'payroll_w2', 'payroll_1099')
-              AND t.cost_cents > 0
-              AND t.payee != ''
+              AND t.cost_cents != 0
+              AND trim(t.payee) != ''
               AND t.service_month != ''
               {t_exclude_clause}
-            GROUP BY t.payee, t.service_month
-            ORDER BY t.payee, t.service_month
+            ORDER BY t.payee, t.service_month, a.alloc_id
             """,
             (scen,),
         ).fetchall()
+
+        alloc_map: dict[tuple[str, str, str], int] = defaultdict(int)
         for row in alloc_rows:
-            key = (str(row["payee"]), str(row["service_month"]))
-            payroll_cents = payroll_map.get(key, 0)
-            allocated_cents = int(row["allocated_cents"])
+            raw_payee = str(row["payee"]).strip()
+            norm = normalize_payee(raw_payee)
+            if not norm:
+                continue
+            display_name.setdefault(norm, raw_payee)
+            key = (
+                norm,
+                str(row["service_month"]),
+                str(row["currency"] or "USD"),
+            )
+            alloc_map[key] += int(row["amount_cents"])
+
+        for key in sorted(alloc_map):
+            norm, month, cur = key
+            payee_label = display_name.get(norm, norm)
+            net_payroll = payroll_map.get(key, 0)
+            allocated_cents = alloc_map[key]
             checked += 1
-            if payroll_cents > 0 and allocated_cents > payroll_cents:
+            if net_payroll <= 0:
+                if allocated_cents > 0:
+                    errors.append(
+                        CheckItem(
+                            level="error",
+                            rule="ledger_person_month_cap",
+                            section=f"{payee_label} ({month}, {scen})",
+                            message=(
+                                f"{payee_label} in {month} (scenario "
+                                f"'{scen}') allocated "
+                                f"{format_dollars(allocated_cents, currency=cur)}"
+                                f" on net payroll "
+                                f"{format_dollars(net_payroll, currency=cur)} "
+                                "(cannot bill positive effort against zero or "
+                                "negative net payroll)."
+                            ),
+                            citation="2 CFR 200.430(g)(1)(iii)",
+                        )
+                    )
+            elif allocated_cents > net_payroll:
                 pct = (
                     Decimal(allocated_cents)
                     * Decimal("100")
-                    / Decimal(payroll_cents)
+                    / Decimal(net_payroll)
                 ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
                 pct_str = ">100.00%" if pct == Decimal("100.00") else f"{pct}%"
                 errors.append(
                     CheckItem(
                         level="error",
                         rule="ledger_person_month_cap",
-                        section=f"{key[0]} ({key[1]}, {scen})",
+                        section=f"{payee_label} ({month}, {scen})",
                         message=(
-                            f"{key[0]} in {key[1]} (scenario '{scen}') "
-                            f"allocated {format_dollars(allocated_cents)} on "
-                            f"{format_dollars(payroll_cents)} positive payroll"
-                            f" ({pct_str}), exceeding 100.00% effort cap."
+                            f"{payee_label} in {month} (scenario '{scen}') "
+                            f"allocated "
+                            f"{format_dollars(allocated_cents, currency=cur)} "
+                            f"on {format_dollars(net_payroll, currency=cur)} "
+                            f"net payroll ({pct_str}), exceeding 100.00% "
+                            "effort / 2 CFR 200.406 applicable-credit cap."
                         ),
                         citation="2 CFR 200.430(g)(1)(iii)",
                     )
@@ -410,7 +642,7 @@ def _check_person_month_cap(
             rule="ledger_person_month_cap",
             message=(
                 f"All {checked} allocated person-month(s) are <= 100.00% "
-                "of positive payroll runs."
+                "of net payroll runs."
             ),
             citation="2 CFR 200.430(g)(1)(iii)",
         )
@@ -534,7 +766,10 @@ def _check_indirect_cap(
                 WHERE scenario = ?
                   AND (
                       lower(tier) = 'indirect'
-                      OR lower(budget_line) LIKE 'indirect%'
+                      OR (
+                          lower(tier) != 'direct'
+                          AND lower(budget_line) LIKE 'indirect%'
+                      )
                   )
                 GROUP BY grant_id
                 """,
@@ -594,6 +829,84 @@ def _check_indirect_cap(
     ]
 
 
+def _check_mtdc_exclusion_review(
+    conn: sqlite3.Connection, scenario: Optional[str]
+) -> list[CheckItem]:
+    """Advisory warning when MTDC grants have unexcluded equipment/capital lines."""
+    has_alloc_excl = has_column(conn, "allocations", "mtdc_excluded")
+    has_gbl = has_table(conn, "grant_budget_lines")
+    g_base_expr = (
+        "g.indirect_base"
+        if has_column(conn, "grants", "indirect_base")
+        else "'mtdc'"
+    )
+    alloc_excl_expr = "a.mtdc_excluded" if has_alloc_excl else "0"
+    if has_gbl:
+        gbl_join = (
+            "LEFT JOIN grant_budget_lines gbl "
+            "ON gbl.grant_id = a.grant_id "
+            "AND gbl.budget_line = a.budget_line"
+        )
+        gbl_excl_expr = "COALESCE(gbl.mtdc_excluded, 0)"
+    else:
+        gbl_join = ""
+        gbl_excl_expr = "0"
+
+    params: list[object] = []
+    scen_filter = ""
+    if scenario is not None:
+        scen_filter = "AND a.scenario = ?"
+        params.append(scenario)
+
+    rows = conn.execute(
+        f"""
+        SELECT
+            a.grant_id,
+            a.scenario,
+            a.budget_line,
+            a.tier,
+            SUM(a.amount_cents) AS amount_cents
+        FROM allocations a
+        JOIN grants g ON g.grant_id = a.grant_id
+        {gbl_join}
+        WHERE g.indirect_rate_bps > 0
+          AND lower({g_base_expr}) = 'mtdc'
+          AND {alloc_excl_expr} = 0
+          AND {gbl_excl_expr} = 0
+          {scen_filter}
+        GROUP BY a.grant_id, a.scenario, lower(a.budget_line), lower(a.tier)
+        ORDER BY a.scenario, a.grant_id, a.budget_line
+        """,
+        params,
+    ).fetchall()
+
+    warnings: list[CheckItem] = []
+    for row in rows:
+        line = str(row["budget_line"] or "").strip()
+        if is_indirect_allocation(str(row["tier"] or ""), line):
+            continue
+        amt = int(row["amount_cents"])
+        if amt <= 0:
+            continue
+        line_lower = line.lower()
+        if any(kw in line_lower for kw in _MTDC_EXCLUDED_LINE_KEYWORDS):
+            warnings.append(
+                CheckItem(
+                    level="warning",
+                    rule="ledger_mtdc_exclusion_review",
+                    section=f"{row['grant_id']}/{line} ({row['scenario']})",
+                    message=(
+                        f"Grant '{row['grant_id']}' uses indirect_base='mtdc' "
+                        f"but budget line '{line}' ({format_dollars(amt)}) is "
+                        "not marked mtdc_excluded: true; verify 2 CFR 200.1 "
+                        "MTDC exclusion."
+                    ),
+                    citation="2 CFR 200.414(f)",
+                )
+            )
+    return warnings
+
+
 def _check_window_compliance(
     conn: sqlite3.Connection, scenario: Optional[str]
 ) -> list[CheckItem]:
@@ -647,35 +960,49 @@ def _check_window_compliance(
         liq_days = int(row["liquidation_days"] or 0)
 
         earliest = start - timedelta(days=pre_days) if start else None
-        if svc is not None:
-            before_start = earliest is not None and svc < earliest
-            after_end = end is not None and svc > end
-            if before_start or after_end:
-                window_str = (
-                    f"[{earliest.isoformat() if earliest else '...'}.."
-                    f"{end.isoformat() if end else '...'}]"
+        if earliest is not None or end is not None:
+            window_str = (
+                f"[{earliest.isoformat() if earliest else '...'}.."
+                f"{end.isoformat() if end else '...'}]"
+            )
+            if svc is None:
+                level = "warning" if win_exc else "error"
+                exc_note = (
+                    f"window_exception: {win_exc}"
+                    if win_exc
+                    else "set window_exception for an authorized exception"
                 )
-                if win_exc:
-                    findings.append(
-                        CheckItem(
-                            level="warning",
-                            rule="ledger_window_compliance",
-                            section=f"{row['grant_id']} ({row['scenario']})",
-                            message=(
-                                f"Allocation on tx '{row['tx_id']}' "
-                                f"({row['payee']}, service_date "
-                                f"{svc.isoformat()}) is outside grant "
-                                f"'{row['grant_id']}' window {window_str} "
-                                f"(pre_award_days={pre_days}; "
-                                f"window_exception: {win_exc})."
-                            ),
-                            citation="2 CFR 200.403(h)",
+                findings.append(
+                    CheckItem(
+                        level=level,
+                        rule="ledger_window_compliance",
+                        section=f"{row['grant_id']} ({row['scenario']})",
+                        message=(
+                            f"Allocation on tx '{row['tx_id']}' "
+                            f"({row['payee']}) is missing a valid "
+                            f"service_date; cannot verify grant "
+                            f"'{row['grant_id']}' window {window_str} "
+                            f"({exc_note})."
+                        ),
+                        citation="2 CFR 200.403(h)",
+                    )
+                )
+            else:
+                before_start = earliest is not None and svc < earliest
+                after_end = end is not None and svc > end
+                if before_start or after_end:
+                    level = "warning" if win_exc else "error"
+                    exc_note = (
+                        f"window_exception: {win_exc}"
+                        if win_exc
+                        else (
+                            "set window_exception for an authorized "
+                            "exception"
                         )
                     )
-                else:
                     findings.append(
                         CheckItem(
-                            level="error",
+                            level=level,
                             rule="ledger_window_compliance",
                             section=f"{row['grant_id']} ({row['scenario']})",
                             message=(
@@ -683,9 +1010,7 @@ def _check_window_compliance(
                                 f"({row['payee']}, service_date "
                                 f"{svc.isoformat()}) is outside grant "
                                 f"'{row['grant_id']}' window {window_str} "
-                                f"(pre_award_days={pre_days}; set "
-                                "window_exception for an authorized "
-                                "exception)."
+                                f"(pre_award_days={pre_days}; {exc_note})."
                             ),
                             citation="2 CFR 200.403(h)",
                         )
@@ -698,44 +1023,51 @@ def _check_window_compliance(
         ):
             paid = _parse_iso_date(str(row["paid_date"] or ""))
             liq_deadline = end + timedelta(days=liq_days)
-            if paid is not None and paid > liq_deadline:
-                if win_exc:
-                    findings.append(
-                        CheckItem(
-                            level="warning",
-                            rule="ledger_window_compliance",
-                            section=f"{row['grant_id']} ({row['scenario']})",
-                            message=(
-                                f"Allocation on tx '{row['tx_id']}' "
-                                f"({row['payee']}, paid_date "
-                                f"{paid.isoformat()}) exceeds grant "
-                                f"'{row['grant_id']}' liquidation deadline "
-                                f"{liq_deadline.isoformat()} "
-                                f"(end_date + {liq_days}d; "
-                                f"window_exception: {win_exc})."
-                            ),
-                            citation="2 CFR 200.344(b)",
-                        )
+            if paid is None:
+                level = "warning" if win_exc else "error"
+                exc_note = (
+                    f"window_exception: {win_exc}"
+                    if win_exc
+                    else "set window_exception for an authorized exception"
+                )
+                findings.append(
+                    CheckItem(
+                        level=level,
+                        rule="ledger_window_compliance",
+                        section=f"{row['grant_id']} ({row['scenario']})",
+                        message=(
+                            f"Allocation on direct-cash tx '{row['tx_id']}' "
+                            f"({row['payee']}) is missing a valid paid_date; "
+                            f"cannot verify grant '{row['grant_id']}' "
+                            f"liquidation deadline {liq_deadline.isoformat()} "
+                            f"(end_date + {liq_days}d; {exc_note})."
+                        ),
+                        citation="2 CFR 200.344(b)",
                     )
-                else:
-                    findings.append(
-                        CheckItem(
-                            level="error",
-                            rule="ledger_window_compliance",
-                            section=f"{row['grant_id']} ({row['scenario']})",
-                            message=(
-                                f"Allocation on tx '{row['tx_id']}' "
-                                f"({row['payee']}, paid_date "
-                                f"{paid.isoformat()}) exceeds grant "
-                                f"'{row['grant_id']}' liquidation deadline "
-                                f"{liq_deadline.isoformat()} "
-                                f"(end_date + {liq_days}d; set "
-                                "window_exception for an authorized "
-                                "exception)."
-                            ),
-                            citation="2 CFR 200.344(b)",
-                        )
+                )
+            elif paid > liq_deadline:
+                level = "warning" if win_exc else "error"
+                exc_note = (
+                    f"window_exception: {win_exc}"
+                    if win_exc
+                    else "set window_exception for an authorized exception"
+                )
+                findings.append(
+                    CheckItem(
+                        level=level,
+                        rule="ledger_window_compliance",
+                        section=f"{row['grant_id']} ({row['scenario']})",
+                        message=(
+                            f"Allocation on tx '{row['tx_id']}' "
+                            f"({row['payee']}, paid_date "
+                            f"{paid.isoformat()}) exceeds grant "
+                            f"'{row['grant_id']}' liquidation deadline "
+                            f"{liq_deadline.isoformat()} "
+                            f"(end_date + {liq_days}d; {exc_note})."
+                        ),
+                        citation="2 CFR 200.344(b)",
                     )
+                )
 
     if findings:
         return findings
@@ -790,10 +1122,8 @@ def _check_fund_isolation(
         tx_fund = str(row["tx_fund"] or "").strip()
         grant_fund = str(row["grant_fund"] or "").strip()
         if (
-            not tx_fund
-            or not grant_fund
-            or tx_fund.lower() == grant_fund.lower()
-        ):
+            not tx_fund and not grant_fund
+        ) or tx_fund.lower() == grant_fund.lower():
             continue
         fund_exc = str(row["fund_exception"] or "").strip()
         if fund_exc:
@@ -928,41 +1258,52 @@ def _check_cross_source_duplicates(
     )
 
     tx_cur_expr = (
-        "currency"
+        "upper(COALESCE(NULLIF(trim(currency), ''), 'USD'))"
         if has_column(conn, "transactions", "currency")
-        else "'USD' AS currency"
+        else "'USD'"
     )
     rows = conn.execute(f"""
-        SELECT tx_id, source, payee, paid_date, cost_cents, {tx_cur_expr}
+        SELECT tx_id, source, payee, service_date, paid_date, cost_cents,
+               {tx_cur_expr} AS currency
         FROM transactions
         WHERE is_direct_cash = 1
           AND cost_cents > 0
-          AND payee != ''
-          AND paid_date != ''
+          AND trim(payee) != ''
+          AND (paid_date != '' OR service_date != '')
           {exclude_clause}
-        ORDER BY paid_date, source, tx_id
+        ORDER BY COALESCE(NULLIF(paid_date, ''), service_date), source, tx_id
         """).fetchall()
 
-    buckets: dict[tuple[str, int], list[tuple[sqlite3.Row, date]]] = (
-        defaultdict(list)
-    )
+    buckets: dict[
+        tuple[str, int, str],
+        list[tuple[sqlite3.Row, Optional[date], Optional[date]]],
+    ] = defaultdict(list)
     for row in rows:
         norm = normalize_payee(str(row["payee"]))
-        paid = _parse_iso_date(str(row["paid_date"]))
-        if not norm or paid is None:
+        paid = _parse_iso_date(str(row["paid_date"] or ""))
+        svc = _parse_iso_date(str(row["service_date"] or ""))
+        if not norm or (paid is None and svc is None):
             continue
-        buckets[(norm, int(row["cost_cents"]))].append((row, paid))
+        cur = str(row["currency"] or "USD").upper()
+        buckets[(norm, int(row["cost_cents"]), cur)].append((row, paid, svc))
 
     warnings: list[CheckItem] = []
     for entries in buckets.values():
         if len(entries) < 2:
             continue
-        for idx, (row_a, date_a) in enumerate(entries):
-            for row_b, date_b in entries[idx + 1 :]:
+        for idx, (row_a, paid_a, svc_a) in enumerate(entries):
+            for row_b, paid_b, svc_b in entries[idx + 1 :]:
                 if str(row_a["source"]) == str(row_b["source"]):
                     continue
-                delta_days = abs((date_b - date_a).days)
-                if delta_days <= 7:
+                diffs: list[int] = []
+                if paid_a is not None and paid_b is not None:
+                    diffs.append(abs((paid_b - paid_a).days))
+                if svc_a is not None and svc_b is not None:
+                    diffs.append(abs((svc_b - svc_a).days))
+                if not diffs:
+                    continue
+                min_delta = min(diffs)
+                if min_delta <= 7:
                     cur = str(row_a["currency"] or "USD")
                     cost = int(row_a["cost_cents"])
                     warnings.append(
@@ -976,10 +1317,13 @@ def _check_cross_source_duplicates(
                                 f"({format_dollars(cost, currency=cur)}): "
                                 f"'{row_a['tx_id']}' (source "
                                 f"'{row_a['source']}', paid "
-                                f"{row_a['paid_date']}) vs "
+                                f"{row_a['paid_date'] or '-'}, service "
+                                f"{row_a['service_date'] or '-'}) vs "
                                 f"'{row_b['tx_id']}' (source "
                                 f"'{row_b['source']}', paid "
-                                f"{row_b['paid_date']}, {delta_days}d apart)."
+                                f"{row_b['paid_date'] or '-'}, service "
+                                f"{row_b['service_date'] or '-'}, "
+                                f"{min_delta}d apart)."
                             ),
                         )
                     )
@@ -1131,8 +1475,8 @@ def _check_budget_line_variance(
                 key = raw_line.lower()
                 amt = int(arow["actual_cents"])
                 actual_by_lower[key] += amt
-                tier = str(arow["tier"] or "").lower()
-                if tier != "indirect" and not key.startswith("indirect"):
+                tier = str(arow["tier"] or "")
+                if not is_indirect_allocation(tier, raw_line):
                     prev_name, prev_amt = non_indirect_lines.get(
                         key, (raw_line or "Unclassified", 0)
                     )
