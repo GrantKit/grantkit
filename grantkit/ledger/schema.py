@@ -180,6 +180,8 @@ class AllocationRow:
     tier: str = "direct"
     mtdc_excluded: bool = False
     rule_cite: str = ""
+    window_exception: str = ""
+    fund_exception: str = ""
     note: str = ""
     alloc_id: Optional[int] = None
 
@@ -264,6 +266,8 @@ CREATE TABLE IF NOT EXISTS allocations (
     tier TEXT NOT NULL DEFAULT 'direct',
     mtdc_excluded INTEGER NOT NULL DEFAULT 0,
     rule_cite TEXT NOT NULL DEFAULT '',
+    window_exception TEXT NOT NULL DEFAULT '',
+    fund_exception TEXT NOT NULL DEFAULT '',
     note TEXT NOT NULL DEFAULT ''
 );
 

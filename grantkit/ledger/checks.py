@@ -139,6 +139,8 @@ def check_ledger(
     items += _check_grant_award_cap(conn, scenario)
     items += _check_indirect_cap(conn, scenario)
     items += _check_window_compliance(conn, scenario)
+    items += _check_fund_isolation(conn, scenario)
+    items += _check_currency_match(conn, scenario)
     items += _check_cross_source_duplicates(conn)
     items += _check_unpaid_allocations(conn, scenario)
     items += _check_budget_line_variance(conn, scenario)
@@ -599,6 +601,10 @@ def _check_window_compliance(
     liq_expr = "g.liquidation_days" if has_liq else "0 AS liquidation_days"
     has_pre = has_column(conn, "grants", "pre_award_days")
     pre_expr = "g.pre_award_days" if has_pre else "0 AS pre_award_days"
+    has_win_exc = has_column(conn, "allocations", "window_exception")
+    win_exc_expr = (
+        "a.window_exception" if has_win_exc else "'' AS window_exception"
+    )
 
     params: list[object] = []
     scen_filter = ""
@@ -613,7 +619,7 @@ def _check_window_compliance(
             a.tx_id,
             a.grant_id,
             a.scenario,
-            a.rule_cite,
+            {win_exc_expr},
             t.payee,
             t.service_date,
             t.paid_date,
@@ -631,11 +637,9 @@ def _check_window_compliance(
         params,
     ).fetchall()
 
-    warnings: list[CheckItem] = []
+    findings: list[CheckItem] = []
     for row in rows:
-        rule_cite = str(row["rule_cite"] or "").strip()
-        if rule_cite:
-            continue
+        win_exc = str(row["window_exception"] or "").strip()
         start = _parse_iso_date(str(row["start_date"] or ""))
         end = _parse_iso_date(str(row["end_date"] or ""))
         svc = _parse_iso_date(str(row["service_date"] or ""))
@@ -651,20 +655,41 @@ def _check_window_compliance(
                     f"[{earliest.isoformat() if earliest else '...'}.."
                     f"{end.isoformat() if end else '...'}]"
                 )
-                warnings.append(
-                    CheckItem(
-                        level="warning",
-                        rule="ledger_window_compliance",
-                        section=f"{row['grant_id']} ({row['scenario']})",
-                        message=(
-                            f"Allocation on tx '{row['tx_id']}' "
-                            f"({row['payee']}, service_date {svc.isoformat()})"
-                            f" is outside grant '{row['grant_id']}' window "
-                            f"{window_str} (pre_award_days={pre_days}) "
-                            "without a rule_cite."
-                        ),
+                if win_exc:
+                    findings.append(
+                        CheckItem(
+                            level="warning",
+                            rule="ledger_window_compliance",
+                            section=f"{row['grant_id']} ({row['scenario']})",
+                            message=(
+                                f"Allocation on tx '{row['tx_id']}' "
+                                f"({row['payee']}, service_date "
+                                f"{svc.isoformat()}) is outside grant "
+                                f"'{row['grant_id']}' window {window_str} "
+                                f"(pre_award_days={pre_days}; "
+                                f"window_exception: {win_exc})."
+                            ),
+                            citation="2 CFR 200.403(h)",
+                        )
                     )
-                )
+                else:
+                    findings.append(
+                        CheckItem(
+                            level="error",
+                            rule="ledger_window_compliance",
+                            section=f"{row['grant_id']} ({row['scenario']})",
+                            message=(
+                                f"Allocation on tx '{row['tx_id']}' "
+                                f"({row['payee']}, service_date "
+                                f"{svc.isoformat()}) is outside grant "
+                                f"'{row['grant_id']}' window {window_str} "
+                                f"(pre_award_days={pre_days}; set "
+                                "window_exception for an authorized "
+                                "exception)."
+                            ),
+                            citation="2 CFR 200.403(h)",
+                        )
+                    )
 
         if (
             liq_days > 0
@@ -674,31 +699,210 @@ def _check_window_compliance(
             paid = _parse_iso_date(str(row["paid_date"] or ""))
             liq_deadline = end + timedelta(days=liq_days)
             if paid is not None and paid > liq_deadline:
-                warnings.append(
-                    CheckItem(
-                        level="warning",
-                        rule="ledger_window_compliance",
-                        section=f"{row['grant_id']} ({row['scenario']})",
-                        message=(
-                            f"Allocation on tx '{row['tx_id']}' "
-                            f"({row['payee']}, paid_date {paid.isoformat()}) "
-                            f"exceeds grant '{row['grant_id']}' liquidation "
-                            f"deadline {liq_deadline.isoformat()} "
-                            f"(end_date + {liq_days}d) without a rule_cite."
-                        ),
-                        citation="2 CFR 200.344(b)",
+                if win_exc:
+                    findings.append(
+                        CheckItem(
+                            level="warning",
+                            rule="ledger_window_compliance",
+                            section=f"{row['grant_id']} ({row['scenario']})",
+                            message=(
+                                f"Allocation on tx '{row['tx_id']}' "
+                                f"({row['payee']}, paid_date "
+                                f"{paid.isoformat()}) exceeds grant "
+                                f"'{row['grant_id']}' liquidation deadline "
+                                f"{liq_deadline.isoformat()} "
+                                f"(end_date + {liq_days}d; "
+                                f"window_exception: {win_exc})."
+                            ),
+                            citation="2 CFR 200.344(b)",
+                        )
                     )
-                )
+                else:
+                    findings.append(
+                        CheckItem(
+                            level="error",
+                            rule="ledger_window_compliance",
+                            section=f"{row['grant_id']} ({row['scenario']})",
+                            message=(
+                                f"Allocation on tx '{row['tx_id']}' "
+                                f"({row['payee']}, paid_date "
+                                f"{paid.isoformat()}) exceeds grant "
+                                f"'{row['grant_id']}' liquidation deadline "
+                                f"{liq_deadline.isoformat()} "
+                                f"(end_date + {liq_days}d; set "
+                                "window_exception for an authorized "
+                                "exception)."
+                            ),
+                            citation="2 CFR 200.344(b)",
+                        )
+                    )
 
-    if warnings:
-        return warnings
+    if findings:
+        return findings
     return [
         CheckItem(
             level="pass",
             rule="ledger_window_compliance",
             message=(
                 "All allocated transactions fall within grant performance "
-                "windows or carry an explicit rule_cite."
+                "and liquidation windows."
+            ),
+        )
+    ]
+
+
+def _check_fund_isolation(
+    conn: sqlite3.Connection, scenario: Optional[str]
+) -> list[CheckItem]:
+    has_fund_exc = has_column(conn, "allocations", "fund_exception")
+    fund_exc_expr = (
+        "a.fund_exception" if has_fund_exc else "'' AS fund_exception"
+    )
+
+    params: list[object] = []
+    scen_filter = ""
+    if scenario is not None:
+        scen_filter = "AND a.scenario = ?"
+        params.append(scenario)
+
+    rows = conn.execute(
+        f"""
+        SELECT
+            a.tx_id,
+            a.grant_id,
+            a.scenario,
+            {fund_exc_expr},
+            t.payee,
+            t.fund AS tx_fund,
+            g.fund AS grant_fund
+        FROM allocations a
+        JOIN transactions t ON t.tx_id = a.tx_id
+        JOIN grants g ON g.grant_id = a.grant_id
+        WHERE t.is_direct_cash = 1
+          {scen_filter}
+        ORDER BY a.scenario, a.grant_id, a.tx_id
+        """,
+        params,
+    ).fetchall()
+
+    findings: list[CheckItem] = []
+    for row in rows:
+        tx_fund = str(row["tx_fund"] or "").strip()
+        grant_fund = str(row["grant_fund"] or "").strip()
+        if (
+            not tx_fund
+            or not grant_fund
+            or tx_fund.lower() == grant_fund.lower()
+        ):
+            continue
+        fund_exc = str(row["fund_exception"] or "").strip()
+        if fund_exc:
+            findings.append(
+                CheckItem(
+                    level="warning",
+                    rule="ledger_fund_isolation",
+                    section=f"{row['grant_id']} ({row['scenario']})",
+                    message=(
+                        f"Cross-fund allocation on tx '{row['tx_id']}' "
+                        f"({row['payee']}, tx fund '{tx_fund}') -> grant "
+                        f"'{row['grant_id']}' (grant fund '{grant_fund}'; "
+                        f"fund_exception: {fund_exc})."
+                    ),
+                )
+            )
+        else:
+            findings.append(
+                CheckItem(
+                    level="error",
+                    rule="ledger_fund_isolation",
+                    section=f"{row['grant_id']} ({row['scenario']})",
+                    message=(
+                        f"Cross-fund allocation on tx '{row['tx_id']}' "
+                        f"({row['payee']}, tx fund '{tx_fund}') -> grant "
+                        f"'{row['grant_id']}' (grant fund '{grant_fund}'; "
+                        "set fund_exception to document an authorized "
+                        "cross-fund recharge)."
+                    ),
+                )
+            )
+
+    if findings:
+        return findings
+    return [
+        CheckItem(
+            level="pass",
+            rule="ledger_fund_isolation",
+            message=(
+                "All allocated direct-cash transactions match their "
+                "grant's fund."
+            ),
+        )
+    ]
+
+
+def _check_currency_match(
+    conn: sqlite3.Connection, scenario: Optional[str]
+) -> list[CheckItem]:
+    tx_cur_expr = (
+        "t.currency"
+        if has_column(conn, "transactions", "currency")
+        else "'USD'"
+    )
+    g_cur_expr = (
+        "g.currency" if has_column(conn, "grants", "currency") else "'USD'"
+    )
+
+    params: list[object] = []
+    scen_filter = ""
+    if scenario is not None:
+        scen_filter = "AND a.scenario = ?"
+        params.append(scenario)
+
+    rows = conn.execute(
+        f"""
+        SELECT
+            a.tx_id,
+            a.grant_id,
+            a.scenario,
+            t.payee,
+            {tx_cur_expr} AS tx_currency,
+            {g_cur_expr} AS grant_currency
+        FROM allocations a
+        JOIN transactions t ON t.tx_id = a.tx_id
+        JOIN grants g ON g.grant_id = a.grant_id
+        WHERE 1 = 1 {scen_filter}
+        ORDER BY a.scenario, a.grant_id, a.tx_id
+        """,
+        params,
+    ).fetchall()
+
+    errors: list[CheckItem] = []
+    for row in rows:
+        tx_cur = str(row["tx_currency"] or "USD").strip().upper()
+        grant_cur = str(row["grant_currency"] or "USD").strip().upper()
+        if tx_cur != grant_cur:
+            errors.append(
+                CheckItem(
+                    level="error",
+                    rule="ledger_currency_match",
+                    section=f"{row['grant_id']} ({row['scenario']})",
+                    message=(
+                        f"Currency mismatch on tx '{row['tx_id']}' "
+                        f"({row['payee']}, {tx_cur}) allocated to grant "
+                        f"'{row['grant_id']}' ({grant_cur}); convert "
+                        "transaction to grant currency before allocating."
+                    ),
+                )
+            )
+
+    if errors:
+        return errors
+    return [
+        CheckItem(
+            level="pass",
+            rule="ledger_currency_match",
+            message=(
+                "All allocated transactions match their grant's currency."
             ),
         )
     ]

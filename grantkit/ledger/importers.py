@@ -1332,14 +1332,17 @@ def import_allocations_data(
 
         mtdc_excluded = _parse_bool(entry.get("mtdc_excluded"), default=False)
         rule_cite = str(entry.get("rule_cite") or "").strip()
+        window_exception = str(entry.get("window_exception") or "").strip()
+        fund_exception = str(entry.get("fund_exception") or "").strip()
         note = str(entry.get("note") or "").strip()
 
         conn.execute(
             """
             INSERT INTO allocations (
                 tx_id, grant_id, scenario, budget_line, amount_cents,
-                tier, mtdc_excluded, rule_cite, note
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                tier, mtdc_excluded, rule_cite, window_exception,
+                fund_exception, note
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 tx_id,
@@ -1350,6 +1353,8 @@ def import_allocations_data(
                 tier,
                 1 if mtdc_excluded else 0,
                 rule_cite,
+                window_exception,
+                fund_exception,
                 note,
             ),
         )

@@ -178,8 +178,8 @@ def test_legacy_qb_account_schema_supported(tmp_path: Path):
             row_count INTEGER NOT NULL,
             status TEXT NOT NULL
         );
-        INSERT INTO grants (grant_id, name, funder, start_date, end_date, award_cents)
-        VALUES ('grant-legacy', 'Legacy Grant', 'Foundation Alpha', '2026-01-01', '2026-12-31', 5000000);
+        INSERT INTO grants (grant_id, name, funder, fund, start_date, end_date, award_cents)
+        VALUES ('grant-legacy', 'Legacy Grant', 'Foundation Alpha', 'main', '2026-01-01', '2026-12-31', 5000000);
         INSERT INTO transactions
             (tx_id, source, fund, period, service_date, service_month, paid_date,
              status, tx_type, qb_account, payee, description, cost_cents, is_direct_cash)
@@ -410,7 +410,11 @@ def test_negative_futa_credit_does_not_cause_false_person_month_error(
             encoding="utf-8",
         )
         import_transactions_csv(
-            conn, rip_csv, preset="rippling", source_name="rippling"
+            conn,
+            rip_csv,
+            preset="rippling",
+            source_name="rippling",
+            fund="main",
         )
         # Allocate 100% of BOTH positive payroll runs ($5k + $5k = $10k)
         # across grant-alpha and grant-beta. Negative -$150 credit must NOT
@@ -497,7 +501,7 @@ def test_mtdc_indirect_cap_and_tdc_comparison(tmp_path: Path):
             encoding="utf-8",
         )
         import_transactions_csv(
-            conn, tx_csv, preset="canonical", source_name="src"
+            conn, tx_csv, preset="canonical", source_name="src", fund="main"
         )
 
         # grant-alpha: indirect_base=mtdc, 15%. Equipment has mtdc_excluded=true.
@@ -622,14 +626,16 @@ def test_award_cap_window_liquidation_unpaid_and_budget_variance(
 
         alloc_csv = tmp_path / "allocs.csv"
         alloc_csv.write_text(
-            "tx_id,grant_id,scenario,budget_line,amount,rule_cite\n"
-            "TX-PRE-OK,grant-alpha,default,Equipment,1000.00,\n"
-            "TX-PRE-BAD,grant-alpha,default,Equipment,1000.00,\n"
-            "TX-PRE-CITED,grant-alpha,default,Equipment,1000.00,2 CFR 200.458 written waiver\n"
-            "TX-LATE-LIQ,grant-alpha,default,Equipment,500.00,\n"
+            "tx_id,grant_id,scenario,budget_line,amount,rule_cite,window_exception\n"
+            "TX-PRE-OK,grant-alpha,default,Equipment,1000.00,,\n"
+            # Generic rule_cite MUST NOT bypass window error!
+            "TX-PRE-BAD,grant-alpha,default,Equipment,1000.00,Grant Budget Row 3,\n"
+            # Explicit window_exception downgrades error -> visible warning!
+            "TX-PRE-CITED,grant-alpha,default,Equipment,1000.00,,2 CFR 200.458 written waiver\n"
+            "TX-LATE-LIQ,grant-alpha,default,Equipment,500.00,,\n"
             # Personnel budget on grant-alpha is $20,000 + 10% = $22,000; $23,000 triggers variance warning!
-            "TX-UNPAID,grant-alpha,default,Personnel,23000.00,\n"
-            "TX-BIG,grant-beta,default,Services,26000.00,\n",
+            "TX-UNPAID,grant-alpha,default,Personnel,23000.00,,\n"
+            "TX-BIG,grant-beta,default,Services,26000.00,,\n",
             encoding="utf-8",
         )
         import_allocations(conn, alloc_csv)
@@ -638,18 +644,20 @@ def test_award_cap_window_liquidation_unpaid_and_budget_variance(
         assert [
             i.level for i in _rule_items(res, "ledger_grant_award_cap")
         ] == ["error"]
-        win_warns = [
-            i
-            for i in _rule_items(res, "ledger_window_compliance")
-            if i.level == "warning"
-        ]
-        # TX-PRE-BAD (service_date) and TX-LATE-LIQ (liquidation_days); NOT TX-PRE-OK or TX-PRE-CITED!
-        assert len(win_warns) == 2
-        assert any("TX-PRE-BAD" in w.message for w in win_warns)
+        win_items = _rule_items(res, "ledger_window_compliance")
+        win_errs = [i for i in win_items if i.level == "error"]
+        win_warns = [i for i in win_items if i.level == "warning"]
+        # TX-PRE-BAD (even with rule_cite!) and TX-LATE-LIQ -> hard ERRORS;
+        # TX-PRE-CITED (explicit window_exception) -> visible WARNING; TX-PRE-OK -> clean!
+        assert len(win_errs) == 2
+        assert any("TX-PRE-BAD" in e.message for e in win_errs)
         assert any(
-            "TX-LATE-LIQ" in w.message and w.citation == "2 CFR 200.344(b)"
-            for w in win_warns
+            "TX-LATE-LIQ" in e.message and e.citation == "2 CFR 200.344(b)"
+            for e in win_errs
         )
+        assert len(win_warns) == 1
+        assert "TX-PRE-CITED" in win_warns[0].message
+        assert "window_exception" in win_warns[0].message
 
         unpaid_warns = [
             i
@@ -1757,5 +1765,76 @@ def test_minimal_legacy_schema_payroll_variants_and_exact_tie(tmp_path: Path):
 
         bc_path = export_beancount(conn, tmp_path / "min.beancount", "s1")
         assert bc_path.exists()
+    finally:
+        conn.close()
+
+
+def test_fund_isolation_and_currency_match_guards(tmp_path: Path):
+    """Cross-fund allocations error unless fund_exception is set (visible warn);
+    mismatched currencies always error."""
+    conn = _seed_core_ledger(tmp_path)
+    try:
+        tx_csv = tmp_path / "cross.csv"
+        tx_csv.write_text(
+            "tx_id,service_date,paid_date,status,tx_type,account,payee,"
+            "description,amount,fund,currency\n"
+            "TX-OTHER-FUND,2026-03-01,2026-03-01,PAID,expense,Services,"
+            "Vendor X,Wrong fund,500.00,sister_org,USD\n"
+            "TX-RECHARGE,2026-03-02,2026-03-02,PAID,expense,Services,"
+            "Vendor Y,Approved recharge,400.00,sister_org,USD\n"
+            "TX-GBP,2026-03-03,2026-03-03,PAID,expense,Services,"
+            "UK Vendor,Unconverted GBP,300.00,main,GBP\n",
+            encoding="utf-8",
+        )
+        import_transactions_csv(
+            conn, tx_csv, preset="canonical", source_name="cross", fund="main"
+        )
+
+        alloc_yaml = tmp_path / "cross_alloc.yaml"
+        alloc_yaml.write_text(
+            yaml.safe_dump(
+                {
+                    "scenario": "default",
+                    "allocations": [
+                        {
+                            "tx_id": "TX-OTHER-FUND",
+                            "grant_id": "grant-alpha",
+                            "budget_line": "Equipment",
+                            "amount": "500.00",
+                        },
+                        {
+                            "tx_id": "TX-RECHARGE",
+                            "grant_id": "grant-alpha",
+                            "budget_line": "Equipment",
+                            "amount": "400.00",
+                            "fund_exception": "Shared closeout recharge",
+                        },
+                        {
+                            "tx_id": "TX-GBP",
+                            "grant_id": "grant-alpha",
+                            "budget_line": "Equipment",
+                            "amount": "300.00",
+                        },
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        import_allocations(conn, alloc_yaml)
+
+        res = check_ledger(conn)
+        fund_items = _rule_items(res, "ledger_fund_isolation")
+        fund_errs = [i for i in fund_items if i.level == "error"]
+        fund_warns = [i for i in fund_items if i.level == "warning"]
+        assert len(fund_errs) == 1
+        assert "TX-OTHER-FUND" in fund_errs[0].message
+        assert len(fund_warns) == 1
+        assert "TX-RECHARGE" in fund_warns[0].message
+        assert "Shared closeout recharge" in fund_warns[0].message
+
+        cur_items = _rule_items(res, "ledger_currency_match")
+        assert [i.level for i in cur_items] == ["error"]
+        assert "TX-GBP" in cur_items[0].message
+        assert "GBP" in cur_items[0].message
     finally:
         conn.close()
