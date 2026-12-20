@@ -13,6 +13,7 @@ import hmac
 import json
 import re
 import secrets
+import socket
 import sqlite3
 import threading
 import webbrowser
@@ -23,8 +24,13 @@ from typing import Any, Callable, Optional
 from urllib.parse import parse_qs, urlparse
 
 from .html_viewer import build_viewer_payload, render_html
+from .importers import (
+    VALID_ALLOCATION_TIERS,
+    _apply_auto_indirect,
+    _validate_allocation_amount_bounds,
+)
 from .reports import render_beancount
-from .schema import LedgerError, dollars_to_cents, open_db
+from .schema import LedgerError, dollars_to_cents, has_column, open_db
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _MAX_BODY_BYTES = 1_048_576
@@ -45,14 +51,17 @@ class LedgerHTTPServer(ThreadingHTTPServer):
         writable: bool = True,
         quiet: bool = False,
     ) -> None:
+        bare_host = server_address[0].strip().strip("[]")
+        if ":" in bare_host:
+            self.address_family = socket.AF_INET6
         self.db_path = Path(db_path).resolve()
         self.title = title
         self.writable = bool(writable)
         self.quiet = bool(quiet)
         self.csrf_token = secrets.token_urlsafe(32) if self.writable else ""
         self.write_lock = threading.Lock()
-        self.bound_host = server_address[0]
-        super().__init__(server_address, LedgerRequestHandler)
+        self.bound_host = bare_host
+        super().__init__((bare_host, server_address[1]), LedgerRequestHandler)
 
     def open_conn(self) -> sqlite3.Connection:
         conn = open_db(self.db_path)
@@ -70,6 +79,44 @@ def _parse_host_without_port(host_header: str) -> str:
     if ":" in raw:
         return raw.split(":", 1)[0]
     return raw
+
+
+def _validate_str_field(
+    body: dict[str, Any],
+    field: str,
+    *,
+    required: bool = False,
+    default: str = "",
+) -> str:
+    """Extract and validate a JSON string field without coercing null/non-strings."""
+    if field not in body:
+        if required:
+            raise LedgerError(f"Field '{field}' is required.")
+        return default
+    val = body[field]
+    if val is None:
+        if required:
+            raise LedgerError(f"Field '{field}' cannot be null.")
+        return default
+    if not isinstance(val, str):
+        raise LedgerError(f"Field '{field}' must be a string.")
+    cleaned = val.strip()
+    if required and not cleaned:
+        raise LedgerError(f"Field '{field}' cannot be empty.")
+    return cleaned
+
+
+def _refresh_auto_indirect_safe(
+    conn: sqlite3.Connection, scenarios: set[str]
+) -> None:
+    """Refresh auto-indirect allocations when the schema supports auto_indirect."""
+    clean_scens = {s for s in scenarios if s}
+    if not clean_scens:
+        return
+    if has_column(conn, "grants", "auto_indirect") and has_column(
+        conn, "grants", "indirect_base"
+    ):
+        _apply_auto_indirect(conn, clean_scens, {})
 
 
 class LedgerRequestHandler(BaseHTTPRequestHandler):
@@ -107,7 +154,7 @@ class LedgerRequestHandler(BaseHTTPRequestHandler):
             return False
         token = self.headers.get("X-GrantKit-Token", "")
         if not self.server.csrf_token or not hmac.compare_digest(
-            token, self.server.csrf_token
+            token.encode("utf-8"), self.server.csrf_token.encode("utf-8")
         ):
             self._send_json(
                 HTTPStatus.FORBIDDEN,
@@ -217,7 +264,7 @@ class LedgerRequestHandler(BaseHTTPRequestHandler):
                     writable=self.server.writable,
                     csrf_token=self.server.csrf_token,
                 )
-            except LedgerError as exc:
+            except (LedgerError, sqlite3.Error) as exc:
                 self._send_json(
                     HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)}
                 )
@@ -235,7 +282,7 @@ class LedgerRequestHandler(BaseHTTPRequestHandler):
             conn = self.server.open_conn()
             try:
                 payload = self._fresh_state(conn)
-            except LedgerError as exc:
+            except (LedgerError, sqlite3.Error) as exc:
                 self._send_json(
                     HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)}
                 )
@@ -257,7 +304,7 @@ class LedgerRequestHandler(BaseHTTPRequestHandler):
                     writable=False,
                     csrf_token="",
                 )
-            except LedgerError as exc:
+            except (LedgerError, sqlite3.Error) as exc:
                 self._send_json(
                     HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)}
                 )
@@ -282,7 +329,7 @@ class LedgerRequestHandler(BaseHTTPRequestHandler):
                     title=self.server.title,
                     include_queries=True,
                 )
-            except LedgerError as exc:
+            except (LedgerError, sqlite3.Error) as exc:
                 self._send_json(
                     HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)}
                 )
@@ -311,26 +358,23 @@ class LedgerRequestHandler(BaseHTTPRequestHandler):
         if body is None:
             return
 
-        tx_id = str(body.get("tx_id") or "").strip()
-        grant_id = str(body.get("grant_id") or "").strip()
-        scenario = str(body.get("scenario") or "").strip()
-        budget_line = str(body.get("budget_line") or "").strip()
-        tier = str(body.get("tier") or "direct").strip() or "direct"
-        rule_cite = str(body.get("rule_cite") or "").strip()
-        note = str(body.get("note") or "").strip()
-
-        if not tx_id or not grant_id or not scenario or not budget_line:
-            self._send_json(
-                HTTPStatus.BAD_REQUEST,
-                {
-                    "error": (
-                        "Fields 'tx_id', 'grant_id', 'scenario', and "
-                        "'budget_line' are required."
-                    )
-                },
-            )
-            return
         try:
+            tx_id = _validate_str_field(body, "tx_id", required=True)
+            grant_id = _validate_str_field(body, "grant_id", required=True)
+            scenario = _validate_str_field(body, "scenario", required=True)
+            budget_line = _validate_str_field(
+                body, "budget_line", required=True
+            )
+            tier = (
+                _validate_str_field(body, "tier", default="direct") or "direct"
+            ).lower()
+            if tier not in VALID_ALLOCATION_TIERS:
+                raise LedgerError(
+                    f"Invalid tier {tier!r}; must be one of "
+                    f"{sorted(VALID_ALLOCATION_TIERS)}."
+                )
+            rule_cite = _validate_str_field(body, "rule_cite", default="")
+            note = _validate_str_field(body, "note", default="")
             amount_cents = dollars_to_cents(body.get("amount", ""))
         except LedgerError as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
@@ -345,9 +389,11 @@ class LedgerRequestHandler(BaseHTTPRequestHandler):
         with self.server.write_lock:
             conn = self.server.open_conn()
             try:
-                if not conn.execute(
-                    "SELECT 1 FROM transactions WHERE tx_id = ?", (tx_id,)
-                ).fetchone():
+                tx_row = conn.execute(
+                    "SELECT cost_cents, is_direct_cash FROM transactions WHERE tx_id = ?",
+                    (tx_id,),
+                ).fetchone()
+                if not tx_row:
                     self._send_json(
                         HTTPStatus.NOT_FOUND,
                         {"error": f"Unknown transaction '{tx_id}'."},
@@ -361,6 +407,13 @@ class LedgerRequestHandler(BaseHTTPRequestHandler):
                         {"error": f"Unknown grant '{grant_id}'."},
                     )
                     return
+                _validate_allocation_amount_bounds(
+                    idx=0,
+                    tx_id=tx_id,
+                    cost_cents=int(tx_row["cost_cents"]),
+                    is_direct_cash=int(tx_row["is_direct_cash"] or 0) == 1,
+                    amount_cents=amount_cents,
+                )
                 cur = conn.execute(
                     """
                     INSERT INTO allocations (
@@ -379,10 +432,12 @@ class LedgerRequestHandler(BaseHTTPRequestHandler):
                         note,
                     ),
                 )
-                conn.commit()
                 new_id = int(cur.lastrowid or 0)
+                _refresh_auto_indirect_safe(conn, {scenario})
+                conn.commit()
                 state = self._fresh_state(conn)
             except (LedgerError, sqlite3.Error) as exc:
+                conn.rollback()
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
             finally:
@@ -426,61 +481,64 @@ class LedgerRequestHandler(BaseHTTPRequestHandler):
                     )
                     return
 
-                grant_id = (
-                    str(body["grant_id"]).strip()
-                    if "grant_id" in body
-                    else str(existing["grant_id"])
-                )
-                scenario = (
-                    str(body["scenario"]).strip()
-                    if "scenario" in body
-                    else str(existing["scenario"])
-                )
-                budget_line = (
-                    str(body["budget_line"]).strip()
-                    if "budget_line" in body
-                    else str(existing["budget_line"])
-                )
-                tier = (
-                    str(body["tier"]).strip() or "direct"
-                    if "tier" in body
-                    else str(existing["tier"] or "direct")
-                )
-                rule_cite = (
-                    str(body["rule_cite"]).strip()
-                    if "rule_cite" in body
-                    else str(existing["rule_cite"] or "")
-                )
-                note = (
-                    str(body["note"]).strip()
-                    if "note" in body
-                    else str(existing["note"] or "")
-                )
-                if "amount" in body:
-                    try:
-                        amount_cents = dollars_to_cents(body["amount"])
-                    except LedgerError as exc:
-                        self._send_json(
-                            HTTPStatus.BAD_REQUEST, {"error": str(exc)}
+                old_scenario = str(existing["scenario"])
+                tx_id_existing = str(existing["tx_id"])
+                try:
+                    grant_id = (
+                        _validate_str_field(body, "grant_id", required=True)
+                        if "grant_id" in body
+                        else str(existing["grant_id"])
+                    )
+                    scenario = (
+                        _validate_str_field(body, "scenario", required=True)
+                        if "scenario" in body
+                        else old_scenario
+                    )
+                    budget_line = (
+                        _validate_str_field(body, "budget_line", required=True)
+                        if "budget_line" in body
+                        else str(existing["budget_line"])
+                    )
+                    if "tier" in body:
+                        tier = (
+                            _validate_str_field(body, "tier", default="direct")
+                            or "direct"
+                        ).lower()
+                    else:
+                        tier = (
+                            str(existing["tier"] or "direct").strip().lower()
+                            or "direct"
                         )
-                        return
-                else:
-                    amount_cents = int(existing["amount_cents"])
+                    if tier not in VALID_ALLOCATION_TIERS:
+                        raise LedgerError(
+                            f"Invalid tier {tier!r}; must be one of "
+                            f"{sorted(VALID_ALLOCATION_TIERS)}."
+                        )
+                    rule_cite = (
+                        _validate_str_field(body, "rule_cite", default="")
+                        if "rule_cite" in body
+                        else str(existing["rule_cite"] or "")
+                    )
+                    note = (
+                        _validate_str_field(body, "note", default="")
+                        if "note" in body
+                        else str(existing["note"] or "")
+                    )
+                    amount_cents = (
+                        dollars_to_cents(body["amount"])
+                        if "amount" in body
+                        else int(existing["amount_cents"])
+                    )
+                except LedgerError as exc:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST, {"error": str(exc)}
+                    )
+                    return
 
-                if (
-                    not grant_id
-                    or not scenario
-                    or not budget_line
-                    or amount_cents == 0
-                ):
+                if amount_cents == 0:
                     self._send_json(
                         HTTPStatus.BAD_REQUEST,
-                        {
-                            "error": (
-                                "'grant_id', 'scenario', 'budget_line', and "
-                                "non-zero 'amount' are required."
-                            )
-                        },
+                        {"error": "Allocation amount cannot be 0.00."},
                     )
                     return
                 if not conn.execute(
@@ -491,6 +549,18 @@ class LedgerRequestHandler(BaseHTTPRequestHandler):
                         {"error": f"Unknown grant '{grant_id}'."},
                     )
                     return
+                tx_row = conn.execute(
+                    "SELECT cost_cents, is_direct_cash FROM transactions WHERE tx_id = ?",
+                    (tx_id_existing,),
+                ).fetchone()
+                if tx_row:
+                    _validate_allocation_amount_bounds(
+                        idx=0,
+                        tx_id=tx_id_existing,
+                        cost_cents=int(tx_row["cost_cents"]),
+                        is_direct_cash=int(tx_row["is_direct_cash"] or 0) == 1,
+                        amount_cents=amount_cents,
+                    )
 
                 conn.execute(
                     """
@@ -510,9 +580,11 @@ class LedgerRequestHandler(BaseHTTPRequestHandler):
                         alloc_id,
                     ),
                 )
+                _refresh_auto_indirect_safe(conn, {old_scenario, scenario})
                 conn.commit()
                 state = self._fresh_state(conn)
             except (LedgerError, sqlite3.Error) as exc:
+                conn.rollback()
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
             finally:
@@ -537,18 +609,25 @@ class LedgerRequestHandler(BaseHTTPRequestHandler):
         with self.server.write_lock:
             conn = self.server.open_conn()
             try:
-                cur = conn.execute(
-                    "DELETE FROM allocations WHERE alloc_id = ?", (alloc_id,)
-                )
-                if cur.rowcount == 0:
+                old_row = conn.execute(
+                    "SELECT scenario FROM allocations WHERE alloc_id = ?",
+                    (alloc_id,),
+                ).fetchone()
+                if not old_row:
                     self._send_json(
                         HTTPStatus.NOT_FOUND,
                         {"error": f"Allocation #{alloc_id} not found."},
                     )
                     return
+                old_scenario = str(old_row["scenario"])
+                conn.execute(
+                    "DELETE FROM allocations WHERE alloc_id = ?", (alloc_id,)
+                )
+                _refresh_auto_indirect_safe(conn, {old_scenario})
                 conn.commit()
                 state = self._fresh_state(conn)
             except (LedgerError, sqlite3.Error) as exc:
+                conn.rollback()
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
             finally:
@@ -615,7 +694,8 @@ def serve_ledger(
         quiet=quiet,
     )
     actual_port = httpd.server_address[1]
-    display_host = f"[{host}]" if ":" in host else host
+    bare_host = httpd.bound_host
+    display_host = f"[{bare_host}]" if ":" in bare_host else bare_host
     url = f"http://{display_host}:{actual_port}/"
     if on_start is not None:
         on_start(url)

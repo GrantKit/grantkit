@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from collections import defaultdict
 from decimal import Decimal
@@ -1061,10 +1062,8 @@ def ledger_export_beancount(
             fava_db: Optional[str] = None
             if fava_extension:
                 try:
-                    fava_db = str(
-                        db_path.resolve().relative_to(
-                            out_path.resolve().parent
-                        )
+                    fava_db = os.path.relpath(
+                        db_path.resolve(), out_path.resolve().parent
                     )
                 except ValueError:
                     fava_db = str(db_path.resolve())

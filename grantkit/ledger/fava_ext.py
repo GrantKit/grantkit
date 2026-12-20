@@ -16,6 +16,7 @@ from the loaded Beancount entries.
 
 from __future__ import annotations
 
+import sqlite3
 from collections import defaultdict
 from decimal import Decimal
 from pathlib import Path
@@ -23,7 +24,7 @@ from typing import Any, Optional, Sequence
 
 from .checks import check_ledger, normalize_payee
 from .reports import grant_burn_report, unassigned_report
-from .schema import LedgerError, format_dollars, open_db
+from .schema import LedgerError, format_dollars, has_column, open_db
 
 try:
     from fava.ext import FavaExtensionBase as _FavaBase
@@ -46,7 +47,8 @@ except ImportError:  # pragma: no cover - optional dependency
 
 def _summarize_beancount_entries(entries: Sequence[Any]) -> dict[str, Any]:
     """Summarize ``Expenses:Grant:*`` and ``Expenses:Unassigned:*`` postings."""
-    grant_totals: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
+    grant_direct: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
+    grant_indirect: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
     unassigned_totals: dict[str, Decimal] = defaultdict(Decimal)
     payee_totals: dict[tuple[str, str, str], Decimal] = defaultdict(Decimal)
 
@@ -55,6 +57,12 @@ def _summarize_beancount_entries(entries: Sequence[Any]) -> dict[str, Any]:
         if not postings:
             continue
         payee = str(getattr(entry, "payee", "") or "(Unspecified)")
+        has_indirect_recovery = any(
+            str(getattr(p, "account", "") or "").startswith(
+                "Income:IndirectRecovery:"
+            )
+            for p in postings
+        )
         for posting in postings:
             acct = str(getattr(posting, "account", "") or "")
             units = getattr(posting, "units", None)
@@ -68,28 +76,37 @@ def _summarize_beancount_entries(entries: Sequence[Any]) -> dict[str, Any]:
             if acct.startswith("Expenses:Grant:"):
                 parts = acct.split(":")
                 grant_seg = parts[2] if len(parts) > 2 else "Grant"
-                grant_totals[(grant_seg, cur)] += amount
+                line_seg = parts[3].lower() if len(parts) > 3 else ""
+                if has_indirect_recovery or line_seg.startswith("indirect"):
+                    grant_indirect[(grant_seg, cur)] += amount
+                else:
+                    grant_direct[(grant_seg, cur)] += amount
                 payee_totals[(cur, payee, grant_seg)] += amount
             elif acct.startswith("Expenses:Unassigned:"):
                 unassigned_totals[cur] += amount
 
-    grants = [
-        {
-            "grant_id": gseg,
-            "name": gseg,
-            "fund": "",
-            "window": "",
-            "currency": cur,
-            "award": "—",
-            "direct": f"{cur} {amt:,.2f}",
-            "indirect": "—",
-            "allocated": f"{cur} {amt:,.2f}",
-            "remaining": "—",
-            "burn_pct": None,
-            "is_over": False,
-        }
-        for (gseg, cur), amt in sorted(grant_totals.items())
-    ]
+    all_grant_keys = sorted(set(grant_direct) | set(grant_indirect))
+    grants = []
+    for gseg, cur in all_grant_keys:
+        direct_amt = grant_direct.get((gseg, cur), Decimal(0))
+        indirect_amt = grant_indirect.get((gseg, cur), Decimal(0))
+        total_amt = direct_amt + indirect_amt
+        grants.append(
+            {
+                "grant_id": gseg,
+                "name": gseg,
+                "fund": "",
+                "window": "",
+                "currency": cur,
+                "award": "—",
+                "direct": f"{cur} {direct_amt:,.2f}",
+                "indirect": f"{cur} {indirect_amt:,.2f}",
+                "allocated": f"{cur} {total_amt:,.2f}",
+                "remaining": "—",
+                "burn_pct": None,
+                "is_over": False,
+            }
+        )
 
     payees_by_cur: dict[str, dict[str, dict[str, Decimal]]] = defaultdict(
         lambda: defaultdict(lambda: defaultdict(Decimal))
@@ -156,7 +173,12 @@ def build_fava_report(
             )
         return report
 
-    conn = open_db(db_path)
+    try:
+        conn = open_db(db_path)
+    except (LedgerError, sqlite3.Error) as exc:
+        report = _summarize_beancount_entries(entries or ())
+        report["db_note"] = f"Could not read GrantKit DB ({exc})."
+        return report
     try:
         scenarios = [
             str(r["scenario"])
@@ -164,18 +186,19 @@ def build_fava_report(
                 "SELECT DISTINCT scenario FROM allocations ORDER BY scenario"
             ).fetchall()
         ]
-        if not scenarios:
-            scenarios = ["default"]
-        active = (
-            scenario
-            if scenario and scenario in scenarios
-            else (scenarios[0] if scenarios else "default")
-        )
+        if scenario:
+            active = scenario
+            if active not in scenarios:
+                scenarios = sorted([*scenarios, active])
+        else:
+            if not scenarios:
+                scenarios = ["default"]
+            active = scenarios[0]
 
         burn_rows = grant_burn_report(conn, scenario=active)
         grants: list[dict[str, Any]] = []
         for b in burn_rows:
-            cur = b["currency"]
+            cur = str(b["currency"] or "").strip().upper() or "USD"
             award_c = int(b["award_cents"])
             alloc_c = int(b["total_allocated_cents"])
             rem_c = int(b["remaining_cents"])
@@ -207,10 +230,15 @@ def build_fava_report(
             )
 
         # Person / vendor x grant matrix grouped by currency
+        cur_expr = (
+            "upper(COALESCE(NULLIF(trim(t.currency), ''), 'USD'))"
+            if has_column(conn, "transactions", "currency")
+            else "'USD'"
+        )
         p_rows = conn.execute(
-            """
+            f"""
             SELECT t.payee, a.grant_id,
-                   upper(COALESCE(NULLIF(trim(t.currency), ''), 'USD')) AS currency,
+                   {cur_expr} AS currency,
                    SUM(a.amount_cents) AS total_cents
             FROM allocations a
             JOIN transactions t ON t.tx_id = a.tx_id
@@ -301,7 +329,7 @@ def build_fava_report(
                 "findings": check_items,
             },
         }
-    except LedgerError as exc:
+    except (LedgerError, sqlite3.Error) as exc:
         report = _summarize_beancount_entries(entries or ())
         report["db_note"] = f"Could not read GrantKit DB ({exc})."
         return report

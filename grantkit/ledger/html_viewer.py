@@ -212,7 +212,7 @@ def build_viewer_payload(
                     1 if tx["is_direct_cash"] else 0,
                     tx["service_month"],
                     int(ar["alloc_id"]),
-                    str(ar["tier"] or "direct"),
+                    "indirect" if is_ind else "direct",
                 ]
             )
 
@@ -518,8 +518,6 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
         <select id="f-tier">
           <option value="direct">direct</option>
           <option value="indirect">indirect</option>
-          <option value="effort_cert">effort_cert</option>
-          <option value="pre_award">pre_award</option>
         </select>
       </label>
     </div>
@@ -1046,7 +1044,9 @@ function openAssignIdx(idx) {
   document.getElementById('dlg-title').textContent = 'Assign Transaction to Grant';
   document.getElementById('dlg-meta').textContent = `${u[0]} · ${LEDGER.payees[u[6]]} · ${u[1] || u[11]} · Remaining ${fmtMoney(u[9], u[4])}`;
   document.getElementById('dlg-error').classList.add('hidden');
-  populateDialogGrants(u[4], state.grantIdx !== null ? LEDGER.grants[state.grantIdx].grant_id : '');
+  const activeGrant = state.grantIdx !== null ? LEDGER.grants[state.grantIdx] : null;
+  const preselectGrantId = activeGrant && activeGrant.currency === u[4] ? activeGrant.grant_id : '';
+  populateDialogGrants(u[4], preselectGrantId);
   document.getElementById('f-amount').value = Number(u[9]).toFixed(2);
   document.getElementById('f-scenario').value = state.scenario;
   document.getElementById('f-line').value = u[7] === 'payroll_w2' ? 'Salaries + Benefits' : (u[7] === 'payroll_1099' ? 'Contractors' : 'Direct');
@@ -1071,7 +1071,7 @@ function openEditAlloc(allocId) {
   document.getElementById('f-amount').value = Number(row.alloc_amt).toFixed(2);
   document.getElementById('f-scenario').value = state.scenario;
   document.getElementById('f-line').value = row.line;
-  document.getElementById('f-tier').value = row.tier || 'direct';
+  document.getElementById('f-tier').value = row.is_ind ? 'indirect' : 'direct';
   document.getElementById('f-cite').value = row.rule_cite || '';
   document.getElementById('f-note').value = row.note || '';
   const dlg = document.getElementById('alloc-dialog');
@@ -1259,8 +1259,8 @@ def render_html(
         csrf_token=csrf_token,
     )
     html = _HTML_TEMPLATE.replace(
-        "__TITLE__", _html_escape_title(title)
-    ).replace("__PAYLOAD__", _safe_json_for_script(payload))
+        "__PAYLOAD__", _safe_json_for_script(payload)
+    ).replace("__TITLE__", _html_escape_title(title))
     # Sanity check: ensure no unescaped closing script tag slipped into JSON
     if len(re.findall(r"</script>", html, re.IGNORECASE)) != 1:
         raise LedgerError("Failed to safely escape HTML script payload.")

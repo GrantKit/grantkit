@@ -3566,6 +3566,8 @@ def test_beancount_queries_and_fava_extension(tmp_path: Path) -> None:
                     "start_date": "2026-01-01",
                     "end_date": "2026-12-31",
                     "award": "10000.00",
+                    "indirect_rate_bps": 1000,
+                    "auto_indirect": 1,
                     "currency": "USD",
                 },
                 {
@@ -3708,7 +3710,20 @@ def test_beancount_queries_and_fava_extension(tmp_path: Path) -> None:
     assert len(rep["checks"]["findings"]) > 0
     assert {pt["currency"] for pt in rep["payee_tables"]} == {"USD", "GBP"}
 
-    # Fava extension Beancount-only fallback when no DB configured
+    # 0-allocation configured scenario stays selected (never silently switches)
+    empty_rep = build_fava_report(db_path, scenario="empty_scen")
+    assert empty_rep["mode"] == "sqlite"
+    assert empty_rep["active_scenario"] == "empty_scen"
+    assert "empty_scen" in empty_rep["scenarios"]
+
+    # Corrupt SQLite file falls back cleanly to Beancount entries without raising
+    bad_db = tmp_path / "corrupt.db"
+    bad_db.write_bytes(b"not a sqlite file")
+    corrupt_rep = build_fava_report(bad_db, entries=[])
+    assert corrupt_rep["mode"] == "beancount_only"
+    assert "Could not read GrantKit DB" in corrupt_rep["db_note"]
+
+    # Fava extension Beancount-only fallback separates Direct vs Indirect postings
     mock_entries = [
         SimpleNamespace(
             payee="Alice Analyst",
@@ -3726,13 +3741,37 @@ def test_beancount_queries_and_fava_extension(tmp_path: Path) -> None:
                     ),
                 ),
             ],
-        )
+        ),
+        SimpleNamespace(
+            payee="Indirect Recovery",
+            postings=[
+                SimpleNamespace(
+                    account="Expenses:Grant:Us-Alpha:Indirect-Costs",
+                    units=SimpleNamespace(
+                        number=Decimal("400.00"), currency="USD"
+                    ),
+                ),
+                SimpleNamespace(
+                    account="Income:IndirectRecovery:Us-Alpha",
+                    units=SimpleNamespace(
+                        number=Decimal("-400.00"), currency="USD"
+                    ),
+                ),
+            ],
+        ),
     ]
     fallback = build_fava_report(None, entries=mock_entries)
     assert fallback["mode"] == "beancount_only"
     assert len(fallback["grants"]) == 1
     assert fallback["grants"][0]["grant_id"] == "Us-Alpha"
+    assert fallback["grants"][0]["direct"] == "USD 4,000.00"
+    assert fallback["grants"][0]["indirect"] == "USD 400.00"
+    assert fallback["grants"][0]["allocated"] == "USD 4,400.00"
     assert fallback["unassigned"][0]["currency"] == "USD"
+
+    # Query directives use latest tx date (CLOSE cutoff: 2026-12-31 auto_indirect), not earliest open_date
+    assert '2026-12-31 query "grant-burn"' in cli_text
+    assert "2026-02-15 open " in cli_text
 
 
 def test_ledger_serve_live_crud_and_security(tmp_path: Path) -> None:
@@ -3751,6 +3790,8 @@ def test_ledger_serve_live_crud_and_security(tmp_path: Path) -> None:
                     "start_date": "2026-01-01",
                     "end_date": "2026-12-31",
                     "award": "10000.00",
+                    "indirect_rate_bps": 1000,
+                    "auto_indirect": 1,
                     "currency": "USD",
                 },
             ],
@@ -3832,7 +3873,7 @@ def test_ledger_serve_live_crud_and_security(tmp_path: Path) -> None:
         assert '"live":false' in exp_text
         assert token not in exp_text
 
-        # 4. CSRF & Content-Type enforcement on writes
+        # 4. CSRF (including non-ASCII header!) & Content-Type enforcement
         status, _, _ = _req(
             "POST",
             "/api/allocations",
@@ -3849,6 +3890,13 @@ def test_ledger_serve_live_crud_and_security(tmp_path: Path) -> None:
             "POST",
             "/api/allocations",
             body={"tx_id": "TX-LIVE-1"},
+            headers={"X-GrantKit-Token": "bad\xfftoken"},
+        )
+        assert status == 403
+        status, _, _ = _req(
+            "POST",
+            "/api/allocations",
+            body={"tx_id": "TX-LIVE-1"},
             headers={
                 "X-GrantKit-Token": token,
                 "Content-Type": "text/plain",
@@ -3856,7 +3904,7 @@ def test_ledger_serve_live_crud_and_security(tmp_path: Path) -> None:
         )
         assert status == 415
 
-        # 5. Valid POST creates allocation and returns live updated state
+        # 5. Valid POST creates allocation AND refreshes auto_indirect live
         status, data, _ = _req(
             "POST",
             "/api/allocations",
@@ -3874,7 +3922,9 @@ def test_ledger_serve_live_crud_and_security(tmp_path: Path) -> None:
         res_post = json.loads(data)
         alloc_id = res_post["alloc_id"]
         assert alloc_id > 0
-        assert len(res_post["state"]["data"]["base"]["allocs"]) == 1
+        # 1 direct ($1000) + 1 auto_indirect ($100 at 10%) = 2 rows, 0 audit errors
+        assert len(res_post["state"]["data"]["base"]["allocs"]) == 2
+        assert res_post["state"]["data"]["base"]["checks"]["errors"] == 0
         assert res_post["state"]["data"]["base"]["unassigned"][0][9] == 500.0
 
         # 6. Export Beancount reflects the live allocation + query directives
@@ -3884,7 +3934,7 @@ def test_ledger_serve_live_crud_and_security(tmp_path: Path) -> None:
         assert "#grant-g_us" in bc_out
         assert 'query "grant-burn"' in bc_out
 
-        # 7. Valid PATCH updates amount & clears unassigned remainder
+        # 7. Valid PATCH updates amount & refreshes auto_indirect ($150)
         status, data, _ = _req(
             "PATCH",
             f"/api/allocations/{alloc_id}",
@@ -3894,8 +3944,36 @@ def test_ledger_serve_live_crud_and_security(tmp_path: Path) -> None:
         assert status == 200, data
         res_patch = json.loads(data)
         assert res_patch["state"]["data"]["base"]["unassigned"] == []
+        assert res_patch["state"]["data"]["base"]["checks"]["errors"] == 0
+        ind_rows = [
+            a
+            for a in res_patch["state"]["data"]["base"]["allocs"]
+            if a[11] == 1
+        ]
+        assert len(ind_rows) == 1 and ind_rows[0][10] == 150.0
 
-        # 8. Invalid inputs return 400 / 404
+        # 8. Invalid inputs (bad tier, null scenario, 0 amount, missing ID) return 400 / 404
+        status, _, _ = _req(
+            "PATCH",
+            f"/api/allocations/{alloc_id}",
+            body={"scenario": None},
+            headers={"X-GrantKit-Token": token},
+        )
+        assert status == 400
+        status, _, _ = _req(
+            "POST",
+            "/api/allocations",
+            body={
+                "tx_id": "TX-LIVE-1",
+                "grant_id": "g_us",
+                "scenario": "base",
+                "budget_line": "Cloud",
+                "amount": "100.00",
+                "tier": "bogus_tier",
+            },
+            headers={"X-GrantKit-Token": token},
+        )
+        assert status == 400
         status, _, _ = _req(
             "POST",
             "/api/allocations",
@@ -3916,7 +3994,7 @@ def test_ledger_serve_live_crud_and_security(tmp_path: Path) -> None:
         )
         assert status == 404
 
-        # 9. Valid DELETE removes allocation and restores unassigned tx
+        # 9. Valid DELETE removes allocation AND cleans up auto_indirect (0 stale errors)
         status, data, _ = _req(
             "DELETE",
             f"/api/allocations/{alloc_id}",
@@ -3925,6 +4003,7 @@ def test_ledger_serve_live_crud_and_security(tmp_path: Path) -> None:
         assert status == 200, data
         res_del = json.loads(data)
         assert res_del["deleted_id"] == alloc_id
+        assert res_del["state"]["data"]["default"]["checks"]["errors"] == 0
     finally:
         httpd.shutdown()
         httpd.server_close()

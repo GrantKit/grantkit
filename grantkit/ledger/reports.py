@@ -1081,6 +1081,11 @@ def render_beancount(
         if emitted_blocks
         else fallback_date
     )
+    query_date = (
+        max(item[0] for item in emitted_blocks)
+        if emitted_blocks
+        else fallback_date
+    )
     tx_blocks = [item[2] for item in emitted_blocks]
 
     header_lines = [
@@ -1100,7 +1105,7 @@ def render_beancount(
 
     query_lines = (
         [
-            f'{open_date} query "{_bc_escape(qname)}" "{_bc_escape(qbql)}"'
+            f'{query_date} query "{_bc_escape(qname)}" "{_bc_escape(qbql)}"'
             for qname, qbql in _BEANCOUNT_QUERIES
         ]
         if include_queries
