@@ -2,7 +2,8 @@
 
 from .checks import check_ledger, compute_grant_indirect_base, normalize_payee
 from .cli import ledger_group
-from .html_viewer import export_html
+from .fava_ext import GrantKitLedgerExtension, build_fava_report
+from .html_viewer import build_viewer_payload, export_html, render_html
 from .importers import (
     VALID_PRESETS,
     build_ledger_from_yaml,
@@ -18,6 +19,7 @@ from .reports import (
     grant_burn_report,
     grant_category_summary,
     person_effort_matrix,
+    render_beancount,
     scenario_diff,
     unassigned_report,
 )
@@ -37,6 +39,7 @@ from .schema import (
     open_db,
     query_unassigned_for_scenario,
 )
+from .server import LedgerHTTPServer, create_ledger_server, serve_ledger
 
 __all__ = [
     # Schema & money
@@ -74,7 +77,16 @@ __all__ = [
     "person_effort_matrix",
     "scenario_diff",
     "export_beancount",
+    "render_beancount",
     "export_html",
+    "render_html",
+    "build_viewer_payload",
+    # Live viewer & Fava extension
+    "LedgerHTTPServer",
+    "create_ledger_server",
+    "serve_ledger",
+    "GrantKitLedgerExtension",
+    "build_fava_report",
     # CLI
     "ledger_group",
 ]

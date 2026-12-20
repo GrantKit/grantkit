@@ -55,6 +55,9 @@ docx = [
 mcp = [
     "mcp>=1.2",
 ]
+fava = [
+    "fava>=1.28",
+]
 dev = [
     "pytest>=7.0",
     "pytest-cov>=4.0",
@@ -64,7 +67,7 @@ dev = [
     "python-docx>=1.0",
 ]
 all = [
-    "grantkit[pdf,docx,mcp]",
+    "grantkit[pdf,docx,mcp,fava]",
 ]
 
 [project.scripts]
@@ -83,6 +86,7 @@ include = ["grantkit*"]
 
 [tool.setuptools.package-data]
 grantkit = ["data/*.yaml", "data/funders/*.yaml", "templates/*"]
+"grantkit.ledger" = ["templates/*.html"]
 
 [tool.black]
 line-length = 79

@@ -41,6 +41,7 @@ from .schema import (
     init_db,
     open_db,
 )
+from .server import serve_ledger
 
 console = Console()
 err_console = Console(stderr=True)
@@ -1031,6 +1032,18 @@ def ledger_diff(
     show_default=True,
     help="Restrict exported file permissions to 0600.",
 )
+@click.option(
+    "--queries/--no-queries",
+    default=True,
+    show_default=True,
+    help="Include saved Beancount BQL query directives (for stock Fava).",
+)
+@click.option(
+    "--fava-extension/--no-fava-extension",
+    default=False,
+    show_default=True,
+    help="Emit a custom 'fava-extension' directive for grantkit.ledger.fava_ext.",
+)
 def ledger_export_beancount(
     out_path: Path,
     db_path: Path,
@@ -1038,11 +1051,23 @@ def ledger_export_beancount(
     title: str,
     checking_account: str,
     private: bool,
+    queries: bool,
+    fava_extension: bool,
 ) -> None:
     """Export a balanced double-entry Beancount journal for a scenario."""
     try:
         conn = open_db(db_path)
         try:
+            fava_db: Optional[str] = None
+            if fava_extension:
+                try:
+                    fava_db = str(
+                        db_path.resolve().relative_to(
+                            out_path.resolve().parent
+                        )
+                    )
+                except ValueError:
+                    fava_db = str(db_path.resolve())
             dest = export_beancount(
                 conn,
                 out_path,
@@ -1050,6 +1075,9 @@ def ledger_export_beancount(
                 title=title,
                 checking_account=checking_account,
                 private=private,
+                include_queries=queries,
+                fava_extension=fava_extension,
+                fava_db_path=fava_db,
             )
         finally:
             conn.close()
@@ -1118,3 +1146,72 @@ def ledger_export_html(
             style="green",
         )
     )
+
+
+@ledger_group.command("serve")
+@DB_OPTION
+@click.option(
+    "--host",
+    default="127.0.0.1",
+    show_default=True,
+    help="Host interface to bind (loopback required unless --read-only).",
+)
+@click.option(
+    "--port",
+    default=8787,
+    show_default=True,
+    type=int,
+    help="TCP port to listen on.",
+)
+@click.option(
+    "--title",
+    default="Grant Allocation Explorer",
+    show_default=True,
+    help="HTML page title.",
+)
+@click.option(
+    "--read-only",
+    is_flag=True,
+    default=False,
+    help="Disable live allocation editing APIs.",
+)
+@click.option(
+    "--open/--no-open",
+    "open_browser",
+    default=True,
+    show_default=True,
+    help="Open the viewer automatically in your default browser.",
+)
+def ledger_serve(
+    db_path: Path,
+    host: str,
+    port: int,
+    title: str,
+    read_only: bool,
+    open_browser: bool,
+) -> None:
+    """Launch the interactive local GrantKit ledger viewer & editor."""
+    mode_label = "read-only" if read_only else "editable"
+
+    def _announce(url: str) -> None:
+        console.print(
+            _cell(
+                f"Serving GrantKit ledger ({mode_label}) at {url}  "
+                "(Ctrl+C to stop)",
+                style="green",
+            )
+        )
+
+    try:
+        serve_ledger(
+            db_path,
+            host=host,
+            port=port,
+            title=title,
+            writable=not read_only,
+            open_browser=open_browser,
+            on_start=_announce,
+        )
+    except (LedgerError, OSError) as exc:
+        _fail_usage(exc)
+        return

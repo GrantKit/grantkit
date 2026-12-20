@@ -823,16 +823,41 @@ def scenario_diff(
     }
 
 
-def export_beancount(
+_BEANCOUNT_QUERIES: tuple[tuple[str, str], ...] = (
+    (
+        "grant-burn",
+        "SELECT root(account, 3) AS grant, sum(position) AS total "
+        "WHERE account ~ '^Expenses:Grant:' GROUP BY 1 ORDER BY 1",
+    ),
+    (
+        "grant-budget-lines",
+        "SELECT account, sum(position) AS total "
+        "WHERE account ~ '^Expenses:Grant:' GROUP BY 1 ORDER BY 1",
+    ),
+    (
+        "payee-by-grant",
+        "SELECT payee, root(account, 3) AS grant, sum(position) AS total "
+        "WHERE account ~ '^Expenses:Grant:' GROUP BY 1, 2 ORDER BY 2, 1",
+    ),
+    (
+        "unassigned-spend",
+        "SELECT account, sum(position) AS total "
+        "WHERE account ~ '^Expenses:Unassigned:' GROUP BY 1 ORDER BY 1",
+    ),
+)
+
+
+def render_beancount(
     conn: sqlite3.Connection,
-    out_path: Path,
     scenario: str = "default",
     *,
     title: str = "Grant Allocation Ledger",
     checking_account: str = "Assets:Operating:Checking",
-    private: bool = True,
-) -> Path:
-    """Export a balanced double-entry Beancount journal for ``scenario``.
+    include_queries: bool = True,
+    fava_extension: bool = False,
+    fava_db_path: Optional[str] = None,
+) -> str:
+    """Render a balanced double-entry Beancount journal string for ``scenario``.
 
     Every emitted transaction sums to exact ``0.00`` in its currency.
     Excluded duplicate transactions are omitted from postings and recorded
@@ -1062,17 +1087,60 @@ def export_beancount(
         f'option "title" "{_bc_escape(title)}"',
         *[f'option "operating_currency" "{c}"' for c in operating_currencies],
         f"; Scenario: {_bc_escape(scenario)}",
-        "",
     ]
+    if fava_extension:
+        cfg: dict[str, str] = {"scenario": scenario}
+        if fava_db_path:
+            cfg["db"] = fava_db_path
+        header_lines.append(
+            f'{open_date} custom "fava-extension" '
+            f'"grantkit.ledger.fava_ext" "{_bc_escape(repr(cfg))}"'
+        )
+    header_lines.append("")
+
+    query_lines = (
+        [
+            f'{open_date} query "{_bc_escape(qname)}" "{_bc_escape(qbql)}"'
+            for qname, qbql in _BEANCOUNT_QUERIES
+        ]
+        if include_queries
+        else []
+    )
     open_lines = [f"{open_date} open {acct}" for acct in sorted(accounts_used)]
 
-    sections = ["\n".join(header_lines), "\n".join(open_lines)]
+    sections = ["\n".join(header_lines)]
+    if query_lines:
+        sections.append("\n".join(query_lines))
+    sections.append("\n".join(open_lines))
     if excluded_comments:
         sections.append("\n".join(excluded_comments))
     if tx_blocks:
         sections.append("\n\n".join(tx_blocks))
-    payload = "\n\n".join(sections).rstrip() + "\n"
+    return "\n\n".join(sections).rstrip() + "\n"
 
+
+def export_beancount(
+    conn: sqlite3.Connection,
+    out_path: Path,
+    scenario: str = "default",
+    *,
+    title: str = "Grant Allocation Ledger",
+    checking_account: str = "Assets:Operating:Checking",
+    private: bool = True,
+    include_queries: bool = True,
+    fava_extension: bool = False,
+    fava_db_path: Optional[str] = None,
+) -> Path:
+    """Export a balanced double-entry Beancount journal for ``scenario``."""
+    payload = render_beancount(
+        conn,
+        scenario=scenario,
+        title=title,
+        checking_account=checking_account,
+        include_queries=include_queries,
+        fava_extension=fava_extension,
+        fava_db_path=fava_db_path,
+    )
     dest = Path(out_path)
     dest.parent.mkdir(parents=True, exist_ok=True)
     if private:
