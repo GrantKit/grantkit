@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import re
 import sqlite3
 import stat
+import threading
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml  # type: ignore[import-untyped]
@@ -16,10 +19,13 @@ from click.testing import CliRunner
 
 from grantkit.cli import main
 from grantkit.ledger import (
+    GrantKitLedgerExtension,
     LedgerError,
+    build_fava_report,
     build_ledger_from_yaml,
     cents_to_dollars,
     check_ledger,
+    create_ledger_server,
     dollars_to_cents,
     export_beancount,
     export_html,
@@ -3542,3 +3548,485 @@ def test_export_html_viewer_and_cli(tmp_path: Path) -> None:
     assert res.exit_code == 0, res.output
     assert cli_out.exists()
     assert "Exported interactive HTML grant explorer" in res.output
+
+
+def test_beancount_queries_and_fava_extension(tmp_path: Path) -> None:
+    """export_beancount emits BQL queries & optional Fava extension; fava_ext works with or without SQLite."""
+    db_path = tmp_path / "fava_test.db"
+    conn = init_db(db_path)
+    try:
+        import_grants_data(
+            conn,
+            [
+                {
+                    "grant_id": "us_alpha",
+                    "name": "Alpha US",
+                    "funder": "Funder A",
+                    "fund": "US",
+                    "start_date": "2026-01-01",
+                    "end_date": "2026-12-31",
+                    "award": "10000.00",
+                    "indirect_rate_bps": 1000,
+                    "auto_indirect": 1,
+                    "currency": "USD",
+                },
+                {
+                    "grant_id": "uk_beta",
+                    "name": "Beta UK",
+                    "funder": "Funder B",
+                    "fund": "UK",
+                    "start_date": "2026-01-01",
+                    "end_date": "2026-12-31",
+                    "award": "5000.00",
+                    "currency": "GBP",
+                },
+            ],
+        )
+        conn.executemany(
+            """
+            INSERT INTO transactions (
+                tx_id, source, fund, period, service_date, service_month,
+                paid_date, status, tx_type, account, payee, description,
+                cost_cents, is_direct_cash, currency
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    "T1",
+                    "qbo",
+                    "US",
+                    "2026-Q1",
+                    "2026-02-15",
+                    "2026-02",
+                    "2026-02-15",
+                    "PAID",
+                    "payroll_w2",
+                    "Salaries",
+                    "Alice Analyst",
+                    "Feb pay",
+                    600000,
+                    1,
+                    "USD",
+                ),
+                (
+                    "T2",
+                    "xero",
+                    "UK",
+                    "2026-Q1",
+                    "2026-02-20",
+                    "2026-02",
+                    "2026-02-20",
+                    "PAID",
+                    "expense",
+                    "Cloud",
+                    "Cloud Corp",
+                    "UK cloud",
+                    200000,
+                    1,
+                    "GBP",
+                ),
+            ],
+        )
+        conn.commit()
+        import_allocations_data(
+            conn,
+            [
+                {
+                    "tx_id": "T1",
+                    "grant_id": "us_alpha",
+                    "budget_line": "Personnel",
+                    "amount": "4000.00",
+                },
+                {
+                    "tx_id": "T2",
+                    "grant_id": "uk_beta",
+                    "budget_line": "Cloud",
+                    "amount": "2000.00",
+                },
+            ],
+            default_scenario="s1",
+        )
+
+        # Default export includes all 4 BQL query directives
+        bc_path = export_beancount(
+            conn,
+            tmp_path / "with_queries.beancount",
+            scenario="s1",
+            fava_extension=True,
+            fava_db_path="fava_test.db",
+        )
+        bc_text = bc_path.read_text(encoding="utf-8")
+        assert 'query "grant-burn"' in bc_text
+        assert 'query "grant-budget-lines"' in bc_text
+        assert 'query "payee-by-grant"' in bc_text
+        assert 'query "unassigned-spend"' in bc_text
+        assert 'custom "fava-extension" "grantkit.ledger.fava_ext"' in bc_text
+        assert "fava_test.db" in bc_text
+
+        # --no-queries omits query directives
+        bc_noq = export_beancount(
+            conn,
+            tmp_path / "no_queries.beancount",
+            scenario="s1",
+            include_queries=False,
+        )
+        assert 'query "grant-burn"' not in bc_noq.read_text(encoding="utf-8")
+    finally:
+        conn.close()
+
+    # CLI flags --fava-extension and --no-queries
+    runner = CliRunner()
+    cli_bc = tmp_path / "cli.beancount"
+    res = runner.invoke(
+        ledger_group,
+        [
+            "export-beancount",
+            str(cli_bc),
+            "--db",
+            str(db_path),
+            "--scenario",
+            "s1",
+            "--fava-extension",
+            "--no-private",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    cli_text = cli_bc.read_text(encoding="utf-8")
+    assert 'custom "fava-extension" "grantkit.ledger.fava_ext"' in cli_text
+    assert 'query "grant-burn"' in cli_text
+
+    # Fava extension SQLite mode via GrantKitLedgerExtension
+    fake_ledger = SimpleNamespace(
+        beancount_file_path=str(cli_bc),
+        all_entries=[],
+    )
+    ext = GrantKitLedgerExtension(fake_ledger)
+    ext.config = {"db": "fava_test.db", "scenario": "s1"}
+    rep = ext.report_data()
+    assert rep["mode"] == "sqlite"
+    assert rep["active_scenario"] == "s1"
+    assert len(rep["grants"]) == 2
+    assert rep["checks"]["errors"] == 0
+    assert len(rep["checks"]["findings"]) > 0
+    assert {pt["currency"] for pt in rep["payee_tables"]} == {"USD", "GBP"}
+
+    # 0-allocation configured scenario stays selected (never silently switches)
+    empty_rep = build_fava_report(db_path, scenario="empty_scen")
+    assert empty_rep["mode"] == "sqlite"
+    assert empty_rep["active_scenario"] == "empty_scen"
+    assert "empty_scen" in empty_rep["scenarios"]
+
+    # Corrupt SQLite file falls back cleanly to Beancount entries without raising
+    bad_db = tmp_path / "corrupt.db"
+    bad_db.write_bytes(b"not a sqlite file")
+    corrupt_rep = build_fava_report(bad_db, entries=[])
+    assert corrupt_rep["mode"] == "beancount_only"
+    assert "Could not read GrantKit DB" in corrupt_rep["db_note"]
+
+    # Fava extension Beancount-only fallback separates Direct vs Indirect postings
+    mock_entries = [
+        SimpleNamespace(
+            payee="Alice Analyst",
+            postings=[
+                SimpleNamespace(
+                    account="Expenses:Grant:Us-Alpha:Personnel",
+                    units=SimpleNamespace(
+                        number=Decimal("4000.00"), currency="USD"
+                    ),
+                ),
+                SimpleNamespace(
+                    account="Expenses:Unassigned:US:Payroll",
+                    units=SimpleNamespace(
+                        number=Decimal("2000.00"), currency="USD"
+                    ),
+                ),
+            ],
+        ),
+        SimpleNamespace(
+            payee="Indirect Recovery",
+            postings=[
+                SimpleNamespace(
+                    account="Expenses:Grant:Us-Alpha:Indirect-Costs",
+                    units=SimpleNamespace(
+                        number=Decimal("400.00"), currency="USD"
+                    ),
+                ),
+                SimpleNamespace(
+                    account="Income:IndirectRecovery:Us-Alpha",
+                    units=SimpleNamespace(
+                        number=Decimal("-400.00"), currency="USD"
+                    ),
+                ),
+            ],
+        ),
+    ]
+    fallback = build_fava_report(None, entries=mock_entries)
+    assert fallback["mode"] == "beancount_only"
+    assert len(fallback["grants"]) == 1
+    assert fallback["grants"][0]["grant_id"] == "Us-Alpha"
+    assert fallback["grants"][0]["direct"] == "USD 4,000.00"
+    assert fallback["grants"][0]["indirect"] == "USD 400.00"
+    assert fallback["grants"][0]["allocated"] == "USD 4,400.00"
+    assert fallback["unassigned"][0]["currency"] == "USD"
+
+    # Query directives use latest tx date (CLOSE cutoff: 2026-12-31 auto_indirect), not earliest open_date
+    assert '2026-12-31 query "grant-burn"' in cli_text
+    assert "2026-02-15 open " in cli_text
+
+
+def test_ledger_serve_live_crud_and_security(tmp_path: Path) -> None:
+    """grantkit ledger serve enforces host/CSRF/read-only security and supports live CRUD + exports."""
+    db_path = tmp_path / "live.db"
+    conn = init_db(db_path)
+    try:
+        import_grants_data(
+            conn,
+            [
+                {
+                    "grant_id": "g_us",
+                    "name": "US Grant",
+                    "funder": "Funder A",
+                    "fund": "US",
+                    "start_date": "2026-01-01",
+                    "end_date": "2026-12-31",
+                    "award": "10000.00",
+                    "indirect_rate_bps": 1000,
+                    "auto_indirect": 1,
+                    "currency": "USD",
+                },
+            ],
+        )
+        conn.execute("""
+            INSERT INTO transactions (
+                tx_id, source, fund, period, service_date, service_month,
+                paid_date, status, tx_type, account, payee, description,
+                cost_cents, is_direct_cash, currency
+            ) VALUES (
+                'TX-LIVE-1', 'qbo', 'US', '2026-Q1', '2026-03-10', '2026-03',
+                '2026-03-10', 'PAID', 'expense', 'Cloud', 'Cloud Vendor',
+                'Compute bill', 150000, 1, 'USD'
+            )
+            """)
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Refuses non-loopback host in writable mode
+    with pytest.raises(LedgerError, match="non-loopback"):
+        create_ledger_server(
+            db_path, host="0.0.0.0", port=0, writable=True, quiet=True
+        )
+
+    httpd = create_ledger_server(
+        db_path,
+        host="127.0.0.1",
+        port=0,
+        title="Live Test Explorer",
+        writable=True,
+        quiet=True,
+    )
+    port = httpd.server_address[1]
+    token = httpd.csrf_token
+    assert len(token) >= 20
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+
+        def _req(
+            method: str,
+            path: str,
+            body: dict | None = None,
+            headers: dict[str, str] | None = None,
+        ) -> tuple[int, bytes, dict[str, str]]:
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            hdrs = dict(headers or {})
+            payload = None
+            if body is not None:
+                payload = json.dumps(body).encode("utf-8")
+                hdrs.setdefault("Content-Type", "application/json")
+            c.request(method, path, body=payload, headers=hdrs)
+            resp = c.getresponse()
+            data = resp.read()
+            resp_hdrs = {k.lower(): v for k, v in resp.getheaders()}
+            c.close()
+            return resp.status, data, resp_hdrs
+
+        # 1. GET / serves live editable HTML with CSRF token
+        status, raw, hdrs = _req("GET", "/")
+        assert status == 200
+        html = raw.decode("utf-8")
+        assert '"live":true' in html
+        assert '"writable":true' in html
+        assert token in html
+        assert hdrs.get("cache-control") == "no-store"
+
+        # 2. DNS-rebinding defense rejects disallowed Host header
+        status, _, _ = _req(
+            "GET", "/api/state", headers={"Host": "evil.example.com"}
+        )
+        assert status == 403
+
+        # 3. Export HTML never leaks CSRF token and has live=false
+        status, exp_html, _ = _req("GET", "/api/export/html")
+        assert status == 200
+        exp_text = exp_html.decode("utf-8")
+        assert '"live":false' in exp_text
+        assert token not in exp_text
+
+        # 4. CSRF (including non-ASCII header!) & Content-Type enforcement
+        status, _, _ = _req(
+            "POST",
+            "/api/allocations",
+            body={
+                "tx_id": "TX-LIVE-1",
+                "grant_id": "g_us",
+                "scenario": "base",
+                "budget_line": "Cloud",
+                "amount": "1500.00",
+            },
+        )
+        assert status == 403
+        status, _, _ = _req(
+            "POST",
+            "/api/allocations",
+            body={"tx_id": "TX-LIVE-1"},
+            headers={"X-GrantKit-Token": "bad\xfftoken"},
+        )
+        assert status == 403
+        status, _, _ = _req(
+            "POST",
+            "/api/allocations",
+            body={"tx_id": "TX-LIVE-1"},
+            headers={
+                "X-GrantKit-Token": token,
+                "Content-Type": "text/plain",
+            },
+        )
+        assert status == 415
+
+        # 5. Valid POST creates allocation AND refreshes auto_indirect live
+        status, data, _ = _req(
+            "POST",
+            "/api/allocations",
+            body={
+                "tx_id": "TX-LIVE-1",
+                "grant_id": "g_us",
+                "scenario": "base",
+                "budget_line": "Cloud",
+                "amount": "1000.00",
+                "note": "Initial split",
+            },
+            headers={"X-GrantKit-Token": token},
+        )
+        assert status == 201, data
+        res_post = json.loads(data)
+        alloc_id = res_post["alloc_id"]
+        assert alloc_id > 0
+        # 1 direct ($1000) + 1 auto_indirect ($100 at 10%) = 2 rows, 0 audit errors
+        assert len(res_post["state"]["data"]["base"]["allocs"]) == 2
+        assert res_post["state"]["data"]["base"]["checks"]["errors"] == 0
+        assert res_post["state"]["data"]["base"]["unassigned"][0][9] == 500.0
+
+        # 6. Export Beancount reflects the live allocation + query directives
+        status, bc_raw, _ = _req("GET", "/api/export/beancount?scenario=base")
+        assert status == 200
+        bc_out = bc_raw.decode("utf-8")
+        assert "#grant-g_us" in bc_out
+        assert 'query "grant-burn"' in bc_out
+
+        # 7. Valid PATCH updates amount & refreshes auto_indirect ($150)
+        status, data, _ = _req(
+            "PATCH",
+            f"/api/allocations/{alloc_id}",
+            body={"amount": "1500.00", "note": "Full allocation"},
+            headers={"X-GrantKit-Token": token},
+        )
+        assert status == 200, data
+        res_patch = json.loads(data)
+        assert res_patch["state"]["data"]["base"]["unassigned"] == []
+        assert res_patch["state"]["data"]["base"]["checks"]["errors"] == 0
+        ind_rows = [
+            a
+            for a in res_patch["state"]["data"]["base"]["allocs"]
+            if a[11] == 1
+        ]
+        assert len(ind_rows) == 1 and ind_rows[0][10] == 150.0
+
+        # 8. Invalid inputs (bad tier, null scenario, 0 amount, missing ID) return 400 / 404
+        status, _, _ = _req(
+            "PATCH",
+            f"/api/allocations/{alloc_id}",
+            body={"scenario": None},
+            headers={"X-GrantKit-Token": token},
+        )
+        assert status == 400
+        status, _, _ = _req(
+            "POST",
+            "/api/allocations",
+            body={
+                "tx_id": "TX-LIVE-1",
+                "grant_id": "g_us",
+                "scenario": "base",
+                "budget_line": "Cloud",
+                "amount": "100.00",
+                "tier": "bogus_tier",
+            },
+            headers={"X-GrantKit-Token": token},
+        )
+        assert status == 400
+        status, _, _ = _req(
+            "POST",
+            "/api/allocations",
+            body={
+                "tx_id": "TX-LIVE-1",
+                "grant_id": "g_us",
+                "scenario": "base",
+                "budget_line": "Cloud",
+                "amount": "0.00",
+            },
+            headers={"X-GrantKit-Token": token},
+        )
+        assert status == 400
+        status, _, _ = _req(
+            "DELETE",
+            "/api/allocations/999999",
+            headers={"X-GrantKit-Token": token},
+        )
+        assert status == 404
+
+        # 9. Valid DELETE removes allocation AND cleans up auto_indirect (0 stale errors)
+        status, data, _ = _req(
+            "DELETE",
+            f"/api/allocations/{alloc_id}",
+            headers={"X-GrantKit-Token": token},
+        )
+        assert status == 200, data
+        res_del = json.loads(data)
+        assert res_del["deleted_id"] == alloc_id
+        assert res_del["state"]["data"]["default"]["checks"]["errors"] == 0
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+    # 10. Read-only mode embeds no CSRF token and blocks mutations
+    ro_httpd = create_ledger_server(
+        db_path, host="127.0.0.1", port=0, writable=False, quiet=True
+    )
+    ro_port = ro_httpd.server_address[1]
+    assert ro_httpd.csrf_token == ""
+    ro_thread = threading.Thread(target=ro_httpd.serve_forever, daemon=True)
+    ro_thread.start()
+    try:
+        c = http.client.HTTPConnection("127.0.0.1", ro_port, timeout=5)
+        c.request(
+            "POST",
+            "/api/allocations",
+            body=b"{}",
+            headers={"Content-Type": "application/json"},
+        )
+        resp = c.getresponse()
+        assert resp.status == 403
+        c.close()
+    finally:
+        ro_httpd.shutdown()
+        ro_httpd.server_close()

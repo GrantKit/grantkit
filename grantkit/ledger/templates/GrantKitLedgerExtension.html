@@ -1,0 +1,144 @@
+{% set req_scenario = request.args.get('scenario') %}
+{% set report = extension.report_data(req_scenario) %}
+
+<style>
+  .gk-note { font-size: 0.9em; opacity: 0.78; margin: 0 0 12px; }
+  .gk-pills { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }
+  .gk-pill {
+    display: inline-block; padding: 4px 10px; border-radius: 6px;
+    border: 1px solid currentColor; text-decoration: none; font-size: 0.85em;
+  }
+  .gk-pill.active { font-weight: 700; text-decoration: underline; }
+  .gk-bar {
+    width: 90px; height: 7px; border-radius: 99px;
+    background: rgba(127, 127, 127, 0.25); overflow: hidden; display: inline-block;
+    vertical-align: middle; margin-right: 6px;
+  }
+  .gk-bar-fill { height: 100%; border-radius: 99px; background: #2563eb; }
+  .gk-bar-fill.ok { background: #15803d; }
+  .gk-bar-fill.over { background: #b91c1c; }
+  .gk-badge {
+    display: inline-block; padding: 2px 7px; border-radius: 99px;
+    font-size: 0.8em; font-weight: 600;
+  }
+  .gk-error { background: rgba(185, 28, 28, 0.16); color: #b91c1c; }
+  .gk-warning { background: rgba(180, 83, 9, 0.16); color: #b45309; }
+  .gk-pass { background: rgba(21, 128, 61, 0.16); color: #15803d; }
+</style>
+
+<h2>GrantKit Post-Award Grants</h2>
+<p class="gk-note">{{ report.db_note }}</p>
+
+{% if report.scenarios|length > 1 %}
+<div class="gk-pills">
+  {% for s in report.scenarios %}
+    <a class="gk-pill {{ 'active' if s == report.active_scenario else '' }}"
+       href="?scenario={{ s|urlencode }}">{{ s }}</a>
+  {% endfor %}
+</div>
+{% endif %}
+
+<h3>Grant Burn &amp; Award Caps{% if report.active_scenario %} ({{ report.active_scenario }}){% endif %}</h3>
+<table>
+  <thead>
+    <tr>
+      <th>Grant</th>
+      <th>Fund</th>
+      <th>Window</th>
+      <th class="num">Award</th>
+      <th class="num">Direct</th>
+      <th class="num">Indirect</th>
+      <th class="num">Allocated</th>
+      <th class="num">Remaining</th>
+      <th class="num">Burn</th>
+    </tr>
+  </thead>
+  <tbody>
+    {% for g in report.grants %}
+    <tr>
+      <td><strong>{{ g.name }}</strong> <code>{{ g.grant_id }}</code></td>
+      <td>{{ g.fund or '—' }}</td>
+      <td>{{ g.window or '—' }}</td>
+      <td class="num">{{ g.award }}</td>
+      <td class="num">{{ g.direct }}</td>
+      <td class="num">{{ g.indirect }}</td>
+      <td class="num"><strong>{{ g.allocated }}</strong></td>
+      <td class="num">{{ g.remaining }}</td>
+      <td class="num">
+        {% if g.burn_pct is not none %}
+          <span class="gk-bar"><span class="gk-bar-fill {{ 'over' if g.is_over else ('ok' if g.burn_pct >= 99.9 else '') }}" style="width: {{ g.bar_pct }}%;"></span></span>
+          {{ '%.1f'|format(g.burn_pct) }}%
+        {% else %}
+          —
+        {% endif %}
+      </td>
+    </tr>
+    {% else %}
+    <tr><td colspan="9">No grant allocations found.</td></tr>
+    {% endfor %}
+  </tbody>
+</table>
+
+{% for pt in report.payee_tables %}
+<h3>Person / Vendor &times; Grant ({{ pt.currency }})</h3>
+<table>
+  <thead>
+    <tr>
+      <th>Payee</th>
+      {% for gid in pt.grants %}
+        <th class="num">{{ gid }}</th>
+      {% endfor %}
+      <th class="num">Total</th>
+    </tr>
+  </thead>
+  <tbody>
+    {% for row in pt.rows %}
+    <tr>
+      <td><strong>{{ row.payee }}</strong></td>
+      {% for cell in row.cells %}
+        <td class="num">{{ cell }}</td>
+      {% endfor %}
+      <td class="num"><strong>{{ row.total }}</strong></td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% endfor %}
+
+{% if report.unassigned %}
+<h3>Unassigned Expenses</h3>
+<table>
+  <thead><tr><th>Currency</th><th class="num">Unassigned Total</th></tr></thead>
+  <tbody>
+    {% for u in report.unassigned %}
+    <tr><td>{{ u.currency }}</td><td class="num">{{ u.total }}</td></tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+
+{% if report.checks %}
+<h3>Audit Invariant Checks ({{ report.checks.errors }} errors &middot; {{ report.checks.warnings }} warnings &middot; {{ report.checks.passed }} passed)</h3>
+<table>
+  <thead>
+    <tr>
+      <th>Level</th>
+      <th>Rule</th>
+      <th>Scope</th>
+      <th>Message</th>
+      <th>Citation</th>
+    </tr>
+  </thead>
+  <tbody>
+    {% for item in report.checks.findings %}
+    <tr>
+      <td><span class="gk-badge gk-{{ item.level }}">{{ item.level|upper }}</span></td>
+      <td><code>{{ item.rule }}</code></td>
+      <td>{{ item.section }}</td>
+      <td>{{ item.message }}</td>
+      <td><code>{{ item.citation }}</code></td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% endif %}
