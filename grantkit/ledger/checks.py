@@ -151,6 +151,7 @@ def check_ledger(
     items += _check_excluded_tx_not_allocated(conn, scenario)
     items += _check_exclusion_chains(conn)
     items += _check_person_month_cap(conn, scenario)
+    items += _check_cross_currency_fte(conn, scenario)
     items += _check_grant_award_cap(conn, scenario)
     items += _check_indirect_cap(conn, scenario)
     items += _check_mtdc_exclusion_review(conn, scenario)
@@ -647,6 +648,180 @@ def _check_person_month_cap(
             citation="2 CFR 200.430(g)(1)(iii)",
         )
     ]
+
+
+def _check_cross_currency_fte(
+    conn: sqlite3.Connection, scenario: Optional[str]
+) -> list[CheckItem]:
+    """Detect cross-currency / cross-entity payroll over-allocation (>100% FTE).
+
+    When the same normalized payee has allocated payroll in more than one
+    currency in the same ``service_month`` (e.g., USD on a US grant and GBP
+    on a UK grant), sums each currency's fractional share of monthly net
+    payroll. Emits an ``error`` if combined effort exceeds 100.00%, or a
+    ``warning`` when <= 100.00% so reviewers verify cross-entity timesheets.
+    """
+    if not has_column(conn, "transactions", "currency"):
+        return []
+
+    exclude_clause = (
+        "AND tx_id NOT IN (SELECT tx_id FROM excluded_transactions)"
+        if has_table(conn, "excluded_transactions")
+        else ""
+    )
+    t_exclude_clause = (
+        "AND t.tx_id NOT IN (SELECT tx_id FROM excluded_transactions)"
+        if has_table(conn, "excluded_transactions")
+        else ""
+    )
+
+    if scenario is not None:
+        scenarios = [scenario]
+    else:
+        scenarios = [
+            str(r["scenario"])
+            for r in conn.execute(
+                "SELECT DISTINCT scenario FROM allocations ORDER BY scenario"
+            ).fetchall()
+        ]
+
+    payroll_rows = conn.execute(f"""
+        SELECT payee, service_month,
+               upper(COALESCE(NULLIF(trim(currency), ''), 'USD')) AS currency,
+               cost_cents
+        FROM transactions
+        WHERE lower(tx_type) IN ('payroll', 'payroll_w2', 'payroll_1099')
+          AND cost_cents != 0
+          AND trim(payee) != ''
+          AND service_month != ''
+          {exclude_clause}
+        """).fetchall()
+
+    payroll_map: dict[tuple[str, str, str], int] = defaultdict(int)
+    display_name: dict[str, str] = {}
+    for row in payroll_rows:
+        raw_payee = str(row["payee"]).strip()
+        norm = normalize_payee(raw_payee)
+        if not norm:
+            continue
+        display_name.setdefault(norm, raw_payee)
+        payroll_map[
+            (norm, str(row["service_month"]), str(row["currency"] or "USD"))
+        ] += int(row["cost_cents"])
+
+    findings: list[CheckItem] = []
+    for scen in scenarios:
+        alloc_rows = conn.execute(
+            f"""
+            SELECT t.payee, t.service_month,
+                   upper(COALESCE(NULLIF(trim(t.currency), ''), 'USD')) AS currency,
+                   a.amount_cents
+            FROM allocations a
+            JOIN transactions t ON t.tx_id = a.tx_id
+            WHERE a.scenario = ?
+              AND lower(t.tx_type) IN ('payroll', 'payroll_w2', 'payroll_1099')
+              AND t.cost_cents != 0
+              AND trim(t.payee) != ''
+              AND t.service_month != ''
+              {t_exclude_clause}
+            """,
+            (scen,),
+        ).fetchall()
+
+        by_pm_cur: dict[tuple[str, str], dict[str, int]] = defaultdict(
+            lambda: defaultdict(int)
+        )
+        for row in alloc_rows:
+            raw_payee = str(row["payee"]).strip()
+            norm = normalize_payee(raw_payee)
+            if not norm:
+                continue
+            display_name.setdefault(norm, raw_payee)
+            cur = str(row["currency"] or "USD")
+            by_pm_cur[(norm, str(row["service_month"]))][cur] += int(
+                row["amount_cents"]
+            )
+
+        for (norm, month), cur_allocs in sorted(by_pm_cur.items()):
+            pos_curs = {c: v for c, v in cur_allocs.items() if v > 0}
+            if len(pos_curs) < 2:
+                continue
+            payee_label = display_name.get(norm, norm)
+            total_frac = Decimal("0")
+            parts: list[str] = []
+            invalid_denom = False
+            for cur in sorted(pos_curs):
+                alloc_c = pos_curs[cur]
+                net_c = payroll_map.get((norm, month, cur), 0)
+                if net_c <= 0:
+                    invalid_denom = True
+                    parts.append(
+                        f"{cur}: {format_dollars(alloc_c, currency=cur)} / "
+                        f"{format_dollars(net_c, currency=cur)}"
+                    )
+                else:
+                    frac = Decimal(alloc_c) / Decimal(net_c)
+                    total_frac += frac
+                    pct_cur = (frac * Decimal("100")).quantize(
+                        Decimal("0.01"), rounding=ROUND_HALF_UP
+                    )
+                    parts.append(
+                        f"{cur} {pct_cur}% "
+                        f"({format_dollars(alloc_c, currency=cur)}/"
+                        f"{format_dollars(net_c, currency=cur)})"
+                    )
+            combined_pct = (total_frac * Decimal("100")).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP
+            )
+            detail = "; ".join(parts)
+            if invalid_denom:
+                findings.append(
+                    CheckItem(
+                        level="error",
+                        rule="ledger_cross_currency_fte",
+                        section=f"{payee_label} ({month}, {scen})",
+                        message=(
+                            f"{payee_label} in {month} (scenario '{scen}') "
+                            f"has positive cross-currency allocations against "
+                            f"non-positive net payroll ({detail})."
+                        ),
+                        citation="2 CFR 200.430(g)(1)(iii)",
+                    )
+                )
+            elif total_frac > Decimal("1"):
+                findings.append(
+                    CheckItem(
+                        level="warning",
+                        rule="ledger_cross_currency_fte",
+                        section=f"{payee_label} ({month}, {scen})",
+                        message=(
+                            f"{payee_label} in {month} (scenario '{scen}') "
+                            f"splits effort across {len(pos_curs)} currencies "
+                            f"whose per-payroll shares sum to {combined_pct}% "
+                            f"({detail}); confirm each entity payroll is "
+                            "part-time so total cross-entity FTE <= 100.00% "
+                            "and costs are not double-charged across entities."
+                        ),
+                        citation="2 CFR 200.430(g)(1)(iii)",
+                    )
+                )
+            else:
+                findings.append(
+                    CheckItem(
+                        level="warning",
+                        rule="ledger_cross_currency_fte",
+                        section=f"{payee_label} ({month}, {scen})",
+                        message=(
+                            f"{payee_label} in {month} (scenario '{scen}') "
+                            f"splits effort across {len(pos_curs)} currencies "
+                            f"({combined_pct}% combined per-payroll shares: "
+                            f"{detail}); verify cross-entity timesheets and "
+                            "recharge agreements."
+                        ),
+                        citation="2 CFR 200.430(g)(1)(iii)",
+                    )
+                )
+    return findings
 
 
 def _check_grant_award_cap(

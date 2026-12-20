@@ -22,13 +22,17 @@ from grantkit.ledger import (
     check_ledger,
     dollars_to_cents,
     export_beancount,
+    export_html,
     grant_burn_report,
     grant_category_summary,
     import_allocations,
+    import_allocations_data,
     import_exclusions,
+    import_grants_data,
     import_grants_yaml,
     import_transactions_csv,
     init_db,
+    ledger_group,
     person_effort_matrix,
     scenario_diff,
     unassigned_report,
@@ -3005,3 +3009,280 @@ def test_opencollective_v2_multi_row_expense_empty_alloc_and_multiline_bc(
         )
     finally:
         conn.close()
+
+
+def test_cross_currency_fte_error_and_warning(tmp_path: Path) -> None:
+    """Same payee allocated in USD + GBP in one month enforces <=100% combined FTE."""
+    db_path = tmp_path / "xcur.db"
+    conn = init_db(db_path)
+    try:
+        import_grants_data(
+            conn,
+            [
+                {
+                    "grant_id": "us_grant",
+                    "name": "US Grant",
+                    "funder": "US Funder",
+                    "fund": "US",
+                    "start_date": "2026-09-01",
+                    "end_date": "2026-12-31",
+                    "award": "100000.00",
+                    "currency": "USD",
+                },
+                {
+                    "grant_id": "uk_grant",
+                    "name": "UK Grant",
+                    "funder": "UK Funder",
+                    "fund": "UK",
+                    "start_date": "2026-09-01",
+                    "end_date": "2026-12-31",
+                    "award": "100000.00",
+                    "currency": "GBP",
+                },
+            ],
+        )
+        conn.executemany(
+            """
+            INSERT INTO transactions (
+                tx_id, source, fund, period, service_date, service_month,
+                paid_date, status, tx_type, account, payee, description,
+                cost_cents, is_direct_cash, currency
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    "US-PAY-1",
+                    "rippling",
+                    "US",
+                    "2026-Q3",
+                    "2026-09-30",
+                    "2026-09",
+                    "2026-09-30",
+                    "PAID",
+                    "payroll_w2",
+                    "Salaries",
+                    "Alice Researcher",
+                    "Sep US payroll",
+                    500000,
+                    1,
+                    "USD",
+                ),
+                (
+                    "UK-PAY-1",
+                    "xero_uk",
+                    "UK",
+                    "2026-Q3",
+                    "2026-09-30",
+                    "2026-09",
+                    "2026-09-30",
+                    "PAID",
+                    "payroll_w2",
+                    "Salaries",
+                    "Alice Researcher",
+                    "Sep UK payroll",
+                    400000,
+                    1,
+                    "GBP",
+                ),
+            ],
+        )
+        conn.commit()
+
+        # 60% US + 60% UK = 120% sum of per-payroll shares -> high-priority warning
+        import_allocations_data(
+            conn,
+            [
+                {
+                    "tx_id": "US-PAY-1",
+                    "grant_id": "us_grant",
+                    "budget_line": "Personnel",
+                    "amount": "3000.00",
+                },
+                {
+                    "tx_id": "UK-PAY-1",
+                    "grant_id": "uk_grant",
+                    "budget_line": "Personnel",
+                    "amount": "2400.00",
+                },
+            ],
+            default_scenario="over",
+        )
+        res_over = check_ledger(conn, scenario="over")
+        assert res_over.errors == 0
+        xc_high = [
+            i
+            for i in res_over.items
+            if i.rule == "ledger_cross_currency_fte" and i.level == "warning"
+        ]
+        assert len(xc_high) == 1
+        assert "120.00%" in xc_high[0].message
+        assert "double-charged" in xc_high[0].message
+
+        # 40% US + 50% UK = 90% combined -> standard cross-entity warning
+        import_allocations_data(
+            conn,
+            [
+                {
+                    "tx_id": "US-PAY-1",
+                    "grant_id": "us_grant",
+                    "budget_line": "Personnel",
+                    "amount": "2000.00",
+                },
+                {
+                    "tx_id": "UK-PAY-1",
+                    "grant_id": "uk_grant",
+                    "budget_line": "Personnel",
+                    "amount": "2000.00",
+                },
+            ],
+            default_scenario="ok_split",
+        )
+        res_ok = check_ledger(conn, scenario="ok_split")
+        assert res_ok.errors == 0
+        xc_warn = [
+            i
+            for i in res_ok.items
+            if i.rule == "ledger_cross_currency_fte" and i.level == "warning"
+        ]
+        assert len(xc_warn) == 1
+        assert "90.00%" in xc_warn[0].message
+
+        # Multi-currency Beancount declares both USD & GBP and tags grants
+        bc_path = export_beancount(
+            conn, tmp_path / "multi.beancount", "ok_split"
+        )
+        bc_text = bc_path.read_text(encoding="utf-8")
+        assert 'option "operating_currency" "USD"' in bc_text
+        assert 'option "operating_currency" "GBP"' in bc_text
+        assert "#grant-us_grant" in bc_text
+        assert "#grant-uk_grant" in bc_text
+    finally:
+        conn.close()
+
+
+def test_export_html_viewer_and_cli(tmp_path: Path) -> None:
+    """export-html produces a self-contained, XSS-safe, multi-currency HTML viewer."""
+    db_path = tmp_path / "viewer.db"
+    conn = init_db(db_path)
+    try:
+        import_grants_data(
+            conn,
+            [
+                {
+                    "grant_id": "alpha_us",
+                    "name": "Alpha US </script><img onerror=alert(1)>",
+                    "funder": "Funder A",
+                    "fund": "US",
+                    "start_date": "2026-01-01",
+                    "end_date": "2026-12-31",
+                    "award": "50000.00",
+                    "currency": "USD",
+                },
+                {
+                    "grant_id": "beta_uk",
+                    "name": "Beta UK",
+                    "funder": "Funder B",
+                    "fund": "UK",
+                    "start_date": "2026-01-01",
+                    "end_date": "2026-12-31",
+                    "award": "20000.00",
+                    "currency": "GBP",
+                },
+            ],
+        )
+        conn.executemany(
+            """
+            INSERT INTO transactions (
+                tx_id, source, fund, period, service_date, service_month,
+                paid_date, status, tx_type, account, payee, description,
+                cost_cents, is_direct_cash, currency
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    "TX-US-1",
+                    "qbo",
+                    "US",
+                    "2026-Q1",
+                    "2026-03-15",
+                    "2026-03",
+                    "2026-03-15",
+                    "PAID",
+                    "payroll_w2",
+                    "Salaries",
+                    "Jane Doe",
+                    "March salary",
+                    1000000,
+                    1,
+                    "USD",
+                ),
+                (
+                    "TX-UK-1",
+                    "xero",
+                    "UK",
+                    "2026-Q1",
+                    "2026-03-15",
+                    "2026-03",
+                    "2026-03-15",
+                    "PAID",
+                    "payroll_w2",
+                    "Salaries",
+                    "John Smith",
+                    "March UK salary",
+                    500000,
+                    1,
+                    "GBP",
+                ),
+            ],
+        )
+        conn.commit()
+        import_allocations_data(
+            conn,
+            [
+                {
+                    "tx_id": "TX-US-1",
+                    "grant_id": "alpha_us",
+                    "budget_line": "Personnel",
+                    "amount": "6000.00",
+                    "note": "Test </script> escape",
+                },
+                {
+                    "tx_id": "TX-UK-1",
+                    "grant_id": "beta_uk",
+                    "budget_line": "Personnel",
+                    "amount": "5000.00",
+                },
+            ],
+            default_scenario="base",
+        )
+
+        out_private = export_html(
+            conn, tmp_path / "explorer.html", title="Test <Title>"
+        )
+        assert out_private.exists()
+        assert (out_private.stat().st_mode & 0o777) == 0o600
+        html = out_private.read_text(encoding="utf-8")
+        assert "<title>Test &lt;Title&gt;</title>" in html
+        assert html.lower().count("</script>") == 1
+        assert "<\\/script>" in html
+        assert "alpha_us" in html and "beta_uk" in html
+        assert "GBP" in html and "USD" in html
+    finally:
+        conn.close()
+
+    # CLI test with --no-private
+    cli_out = tmp_path / "cli_explorer.html"
+    runner = CliRunner()
+    res = runner.invoke(
+        ledger_group,
+        [
+            "export-html",
+            str(cli_out),
+            "--db",
+            str(db_path),
+            "--no-private",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert cli_out.exists()
+    assert "Exported interactive HTML grant explorer" in res.output

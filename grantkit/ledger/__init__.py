@@ -2,6 +2,7 @@
 
 from .checks import check_ledger, compute_grant_indirect_base, normalize_payee
 from .cli import ledger_group
+from .html_viewer import export_html
 from .importers import (
     VALID_PRESETS,
     build_ledger_from_yaml,
@@ -73,6 +74,7 @@ __all__ = [
     "person_effort_matrix",
     "scenario_diff",
     "export_beancount",
+    "export_html",
     # CLI
     "ledger_group",
 ]
