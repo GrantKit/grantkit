@@ -3529,6 +3529,10 @@ def test_export_html_viewer_and_cli(tmp_path: Path) -> None:
         # Non-cash indirect row preserves is_direct_cash=0 and service_month
         assert "isSettledRow(" in html
         assert '"IND-ALPHA"' in html
+        # Exact whole-dollar formatting (no cents, no 'k' abbreviations)
+        assert "minimumFractionDigits: 0, maximumFractionDigits: 0" in html
+        assert "fmtShort(" not in html
+        assert ".toFixed(1) + 'k'" not in html
     finally:
         conn.close()
 
@@ -3764,10 +3768,11 @@ def test_beancount_queries_and_fava_extension(tmp_path: Path) -> None:
     assert fallback["mode"] == "beancount_only"
     assert len(fallback["grants"]) == 1
     assert fallback["grants"][0]["grant_id"] == "Us-Alpha"
-    assert fallback["grants"][0]["direct"] == "USD 4,000.00"
-    assert fallback["grants"][0]["indirect"] == "USD 400.00"
-    assert fallback["grants"][0]["allocated"] == "USD 4,400.00"
+    assert fallback["grants"][0]["direct"] == "$4,000"
+    assert fallback["grants"][0]["indirect"] == "$400"
+    assert fallback["grants"][0]["allocated"] == "$4,400"
     assert fallback["unassigned"][0]["currency"] == "USD"
+    assert fallback["unassigned"][0]["total"] == "$2,000"
 
     # Query directives use latest tx date (CLOSE cutoff: 2026-12-31 auto_indirect), not earliest open_date
     assert '2026-12-31 query "grant-burn"' in cli_text

@@ -18,13 +18,30 @@ from __future__ import annotations
 
 import sqlite3
 from collections import defaultdict
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
 from .checks import check_ledger, normalize_payee
 from .reports import grant_burn_report, unassigned_report
-from .schema import LedgerError, format_dollars, has_column, open_db
+from .schema import LedgerError, has_column, open_db
+
+_CUR_SYM = {"USD": "$", "GBP": "£", "EUR": "€"}
+
+
+def _format_whole_currency(amount: Decimal, currency: str = "USD") -> str:
+    """Format a currency amount as exact whole units (no cents, no k suffix)."""
+    cur = (currency or "USD").strip().upper() or "USD"
+    sym = _CUR_SYM.get(cur, f"{cur} ")
+    whole = int(amount.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+    sign = "-" if whole < 0 else ""
+    return f"{sign}{sym}{abs(whole):,}"
+
+
+def _format_whole_cents(cents: int, currency: str = "USD") -> str:
+    """Format integer cents as whole currency units."""
+    return _format_whole_currency(Decimal(cents) / Decimal(100), currency)
+
 
 try:
     from fava.ext import FavaExtensionBase as _FavaBase
@@ -99,9 +116,9 @@ def _summarize_beancount_entries(entries: Sequence[Any]) -> dict[str, Any]:
                 "window": "",
                 "currency": cur,
                 "award": "—",
-                "direct": f"{cur} {direct_amt:,.2f}",
-                "indirect": f"{cur} {indirect_amt:,.2f}",
-                "allocated": f"{cur} {total_amt:,.2f}",
+                "direct": _format_whole_currency(direct_amt, cur),
+                "indirect": _format_whole_currency(indirect_amt, cur),
+                "allocated": _format_whole_currency(total_amt, cur),
                 "remaining": "—",
                 "burn_pct": None,
                 "is_over": False,
@@ -129,10 +146,14 @@ def _summarize_beancount_entries(entries: Sequence[Any]) -> dict[str, Any]:
                 {
                     "payee": payee,
                     "cells": [
-                        (f"{cur} {pmap[g]:,.2f}" if g in pmap else "—")
+                        (
+                            _format_whole_currency(pmap[g], cur)
+                            if g in pmap
+                            else "—"
+                        )
                         for g in g_cols
                     ],
-                    "total": f"{cur} {tot:,.2f}",
+                    "total": _format_whole_currency(tot, cur),
                 }
             )
         payee_tables.append({"currency": cur, "grants": g_cols, "rows": rows})
@@ -150,7 +171,7 @@ def _summarize_beancount_entries(entries: Sequence[Any]) -> dict[str, Any]:
         "grants": grants,
         "payee_tables": payee_tables,
         "unassigned": [
-            {"currency": cur, "total": f"{cur} {amt:,.2f}"}
+            {"currency": cur, "total": _format_whole_currency(amt, cur)}
             for cur, amt in sorted(unassigned_totals.items())
         ],
         "checks": None,
@@ -214,15 +235,13 @@ def build_fava_report(
                     "fund": b["fund"],
                     "window": f"{b['start_date']} → {b['end_date']}",
                     "currency": cur,
-                    "award": format_dollars(award_c, currency=cur),
-                    "direct": format_dollars(
-                        int(b["direct_cents"]), currency=cur
+                    "award": _format_whole_cents(award_c, cur),
+                    "direct": _format_whole_cents(int(b["direct_cents"]), cur),
+                    "indirect": _format_whole_cents(
+                        int(b["indirect_cents"]), cur
                     ),
-                    "indirect": format_dollars(
-                        int(b["indirect_cents"]), currency=cur
-                    ),
-                    "allocated": format_dollars(alloc_c, currency=cur),
-                    "remaining": format_dollars(rem_c, currency=cur),
+                    "allocated": _format_whole_cents(alloc_c, cur),
+                    "remaining": _format_whole_cents(rem_c, cur),
                     "burn_pct": burn_pct,
                     "bar_pct": max(0.0, min(100.0, burn_pct)),
                     "is_over": alloc_c > award_c,
@@ -276,13 +295,13 @@ def build_fava_report(
                         "payee": payee,
                         "cells": [
                             (
-                                format_dollars(pmap[g], currency=cur)
+                                _format_whole_cents(pmap[g], cur)
                                 if pmap.get(g, 0) != 0
                                 else "—"
                             )
                             for g in g_cols
                         ],
-                        "total": format_dollars(tot_c, currency=cur),
+                        "total": _format_whole_cents(tot_c, cur),
                     }
                 )
             payee_tables.append(
@@ -309,7 +328,7 @@ def build_fava_report(
         for urow in unassigned_report(conn, scenario=active):
             un_by_cur[urow["currency"]] += int(urow["unassigned_cents"])
         unassigned_list = [
-            {"currency": cur, "total": format_dollars(c, currency=cur)}
+            {"currency": cur, "total": _format_whole_cents(c, cur)}
             for cur, c in sorted(un_by_cur.items())
             if c != 0
         ]
