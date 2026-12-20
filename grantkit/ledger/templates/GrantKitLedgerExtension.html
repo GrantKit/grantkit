@@ -2,28 +2,32 @@
 {% set report = extension.report_data(req_scenario) %}
 
 <style>
-  .gk-note { font-size: 0.9em; opacity: 0.78; margin: 0 0 12px; }
+  /* GrantKit Manuscript + Terminal tokens */
+  .gk-note { font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 0.82em; color: #6b6359; margin: 0 0 12px; }
   .gk-pills { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }
   .gk-pill {
-    display: inline-block; padding: 4px 10px; border-radius: 6px;
-    border: 1px solid currentColor; text-decoration: none; font-size: 0.85em;
+    display: inline-block; padding: 4px 10px; border-radius: 0;
+    border: 1px solid #d9cfbe; text-decoration: none;
+    font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 0.8em;
+    color: inherit;
   }
-  .gk-pill.active { font-weight: 700; text-decoration: underline; }
+  .gk-pill.active { background: #1a140e; color: #f5f1e8; border-color: #1a140e; font-weight: 600; }
   .gk-bar {
-    width: 90px; height: 7px; border-radius: 99px;
-    background: rgba(127, 127, 127, 0.25); overflow: hidden; display: inline-block;
+    width: 90px; height: 6px; border-radius: 0;
+    background: #e8decf; overflow: hidden; display: inline-block;
     vertical-align: middle; margin-right: 6px;
   }
-  .gk-bar-fill { height: 100%; border-radius: 99px; background: #2563eb; }
-  .gk-bar-fill.ok { background: #15803d; }
-  .gk-bar-fill.over { background: #b91c1c; }
+  .gk-bar-fill { height: 100%; border-radius: 0; background: #b83d24; }
+  .gk-bar-fill.ok { background: #4f6b3e; }
+  .gk-bar-fill.over { background: #8a2c18; }
   .gk-badge {
-    display: inline-block; padding: 2px 7px; border-radius: 99px;
-    font-size: 0.8em; font-weight: 600;
+    display: inline-block; padding: 2px 6px; border-radius: 0;
+    font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 0.75em;
+    letter-spacing: 0.08em; font-weight: 500; border: 1px solid transparent;
   }
-  .gk-error { background: rgba(185, 28, 28, 0.16); color: #b91c1c; }
-  .gk-warning { background: rgba(180, 83, 9, 0.16); color: #b45309; }
-  .gk-pass { background: rgba(21, 128, 61, 0.16); color: #15803d; }
+  .gk-error { background: rgba(184, 61, 36, 0.10); border-color: #b83d24; color: #8a2c18; }
+  .gk-warning { background: rgba(233, 200, 74, 0.24); border-color: #b78a2a; color: #1a140e; }
+  .gk-pass { background: rgba(79, 107, 62, 0.10); border-color: #4f6b3e; color: #4f6b3e; }
 </style>
 
 <h2>GrantKit Post-Award Grants</h2>

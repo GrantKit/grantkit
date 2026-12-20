@@ -303,162 +303,312 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>__TITLE__</title>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet" />
 <style>
+  /* GrantKit design system — "Manuscript + Terminal" (matches grantkit.io & app.grantkit.io) */
   :root {
-    --bg: #f8fafc; --card: #ffffff; --border: #e2e8f0; --fg: #0f172a;
-    --muted: #64748b; --accent: #f1f5f9; --primary: #2563eb; --primary-fg: #ffffff;
-    --success: #15803d; --warning: #b45309; --error: #b91c1c;
-    --c0: #2563eb; --c1: #0d9488; --c2: #d97706; --c3: #7c3aed;
-    --c4: #db2777; --c5: #059669; --c6: #ea580c; --c7: #4f46e5;
-  }
-  @media (prefers-color-scheme: dark) {
-    :root:not([data-theme="light"]) {
-      --bg: #0b1120; --card: #111827; --border: #1f2937; --fg: #f8fafc;
-      --muted: #94a3b8; --accent: #1e293b; --primary: #3b82f6; --primary-fg: #ffffff;
-      --success: #4ade80; --warning: #fbbf24; --error: #f87171;
-      --c0: #60a5fa; --c1: #2dd4bf; --c2: #fbbf24; --c3: #a78bfa;
-      --c4: #f472b6; --c5: #34d399; --c6: #fb923c; --c7: #818cf8;
-    }
+    color-scheme: light;
+    --color-paper: #f5f1e8;
+    --color-paper-warm: #efe8d5;
+    --color-paper-deep: #e8decf;
+    --color-ink: #1a140e;
+    --color-ink-soft: #2b241c;
+    --color-ink-muted: #6b6359;
+    --color-ink-faint: #9a9185;
+    --color-rule: #d9cfbe;
+    --color-rule-soft: #e6ddca;
+    --color-accent: #b83d24;
+    --color-accent-deep: #8a2c18;
+    --color-accent-soft: rgba(184, 61, 36, 0.10);
+    --color-accent-wash: rgba(184, 61, 36, 0.04);
+    --color-mark: #e9c84a;
+    --color-mark-soft: rgba(233, 200, 74, 0.24);
+    --color-success: #4f6b3e;
+    --color-warning: #b78a2a;
+    --color-danger: #8a2c18;
+
+    --font-display: 'Instrument Serif', 'Times New Roman', Georgia, serif;
+    --font-body: 'IBM Plex Sans', system-ui, -apple-system, sans-serif;
+    --font-mono: 'IBM Plex Mono', ui-monospace, 'SFMono-Regular', Menlo, monospace;
+
+    /* Semantic aliases */
+    --bg: var(--color-paper);
+    --card: var(--color-paper);
+    --card-warm: var(--color-paper-warm);
+    --border: var(--color-rule);
+    --border-soft: var(--color-rule-soft);
+    --fg: var(--color-ink);
+    --muted: var(--color-ink-muted);
+    --faint: var(--color-ink-faint);
+    --accent: var(--color-paper-warm);
+    --primary: var(--color-ink);
+    --primary-fg: var(--color-paper);
+    --brand-red: var(--color-accent);
+    --success: var(--color-success);
+    --warning: var(--color-warning);
+    --error: var(--color-danger);
+
+    /* Earthy editorial series pigments */
+    --c0: #b83d24; --c1: #2f6b6f; --c2: #4f6b3e; --c3: #b78a2a;
+    --c4: #5c4b6e; --c5: #8a5a32; --c6: #3d5a73; --c7: #7d6f5d;
   }
   :root[data-theme="dark"] {
-    --bg: #0b1120; --card: #111827; --border: #1f2937; --fg: #f8fafc;
-    --muted: #94a3b8; --accent: #1e293b; --primary: #3b82f6; --primary-fg: #ffffff;
-    --success: #4ade80; --warning: #fbbf24; --error: #f87171;
-    --c0: #60a5fa; --c1: #2dd4bf; --c2: #fbbf24; --c3: #a78bfa;
-    --c4: #f472b6; --c5: #34d399; --c6: #fb923c; --c7: #818cf8;
+    color-scheme: dark;
+    --color-paper: #161512;
+    --color-paper-warm: #1e1c18;
+    --color-paper-deep: #26231d;
+    --color-ink: #ece8df;
+    --color-ink-soft: #d5cfc3;
+    --color-ink-muted: #a6a094;
+    --color-ink-faint: #736e63;
+    --color-rule: #322e27;
+    --color-rule-soft: #26231d;
+    --color-accent: #df7256;
+    --color-accent-deep: #e88a70;
+    --color-accent-soft: rgba(223, 114, 86, 0.16);
+    --color-accent-wash: rgba(223, 114, 86, 0.06);
+    --color-mark: #e9c84a;
+    --color-mark-soft: rgba(233, 200, 74, 0.20);
+    --color-success: #8ab072;
+    --color-warning: #e0b254;
+    --color-danger: #e88a70;
+
+    --c0: #df7256; --c1: #6fb2b6; --c2: #8ab072; --c3: #e0b254;
+    --c4: #a993c2; --c5: #c98f5e; --c6: #7ba3c4; --c7: #a89c8a;
   }
   * { box-sizing: border-box; }
+  html { background: var(--color-paper); color: var(--color-ink); }
   body {
-    margin: 0; padding: 0; background: var(--bg); color: var(--fg);
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    font-size: 14px; line-height: 1.45;
+    margin: 0; padding: 0; background: var(--color-paper); color: var(--color-ink);
+    font-family: var(--font-body); font-size: 14px; line-height: 1.55;
+    -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale;
   }
-  .wrap { max-width: 1320px; margin: 0 auto; padding: 20px 16px 40px; }
+  ::selection { background: var(--color-accent); color: var(--color-paper); }
+  :focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; border-radius: 1px; }
+  .wrap { max-width: 1320px; margin: 0 auto; padding: 24px clamp(16px, 3vw, 32px) 56px; }
+
+  /* Masthead & editorial rules */
+  .masthead {
+    display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between;
+    gap: 12px; padding-bottom: 14px; border-bottom: 1px solid var(--color-rule); margin-bottom: 18px;
+  }
+  .brand { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+  .brand-wordmark {
+    font-family: var(--font-display); font-size: 1.75rem; font-weight: 400;
+    letter-spacing: -0.02em; line-height: 1; color: var(--color-ink);
+  }
+  .brand-section {
+    font-family: var(--font-display); font-style: italic; font-size: 1.35rem;
+    color: var(--color-accent); line-height: 1;
+  }
+  .eyebrow {
+    font-family: var(--font-mono); font-size: 0.7rem; letter-spacing: 0.16em;
+    text-transform: uppercase; color: var(--color-ink-muted);
+  }
   .header {
     display: flex; flex-wrap: wrap; justify-content: space-between;
-    align-items: center; gap: 12px; padding-bottom: 14px;
-    border-bottom: 1px solid var(--border); margin-bottom: 16px;
+    align-items: flex-end; gap: 16px; padding-bottom: 16px;
+    border-bottom: 1px solid var(--color-rule); margin-bottom: 20px;
   }
-  .header h1 { margin: 0; font-size: 20px; font-weight: 650; }
-  .sub { font-size: 12px; color: var(--muted); margin-top: 3px; }
+  .header h1 {
+    margin: 0; font-family: var(--font-display); font-size: clamp(1.75rem, 3vw, 2.35rem);
+    font-weight: 400; letter-spacing: -0.015em; line-height: 1.05; color: var(--color-ink);
+  }
+  .sub {
+    font-family: var(--font-mono); font-size: 11.5px; color: var(--color-ink-muted);
+    margin-top: 5px; letter-spacing: 0.01em;
+  }
+  .rule-double {
+    border: none; border-top: 1px solid var(--color-rule);
+    border-bottom: 1px solid var(--color-rule); height: 5px; margin: 28px 0 14px;
+  }
   .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+
+  /* Controls & Buttons — sharp editorial geometry */
   .seg {
-    display: inline-flex; background: var(--card); border: 1px solid var(--border);
-    border-radius: 8px; padding: 2px; gap: 2px;
+    display: inline-flex; background: var(--color-paper-warm);
+    border: 1px solid var(--color-rule); border-radius: 0; padding: 2px; gap: 2px;
   }
-  button, select, input {
-    font: inherit; font-size: 12px; color: var(--fg);
-  }
+  button, select, input { font: inherit; font-size: 12px; color: var(--color-ink); }
   .btn {
-    border: 1px solid var(--border); background: var(--card); border-radius: 8px;
-    padding: 6px 10px; cursor: pointer; font-weight: 500;
+    display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+    border: 1px solid var(--color-rule); background: var(--color-paper);
+    color: var(--color-ink); border-radius: 0; padding: 6px 11px;
+    cursor: pointer; font-family: var(--font-mono); font-size: 11.5px;
+    letter-spacing: 0.02em; transition: background 140ms ease, color 140ms ease, border-color 140ms ease, transform 120ms ease;
   }
-  .btn:hover { background: var(--accent); }
-  .btn.active { background: var(--primary); color: var(--primary-fg); border-color: var(--primary); }
-  .seg .btn { border: none; background: transparent; padding: 5px 10px; border-radius: 6px; }
-  .seg .btn.active { background: var(--primary); color: var(--primary-fg); }
+  .btn:hover { border-color: var(--color-ink); background: var(--color-paper-warm); }
+  .btn.active {
+    background: var(--color-ink); color: var(--color-paper); border-color: var(--color-ink);
+  }
+  .seg .btn { border: 1px solid transparent; background: transparent; padding: 5px 10px; }
+  .seg .btn:hover { background: var(--color-paper); border-color: var(--color-rule); }
+  .seg .btn.active {
+    background: var(--color-ink); color: var(--color-paper); border-color: var(--color-ink);
+  }
+  .btn-sm { padding: 3px 8px; font-size: 11px; }
+  .btn-primary {
+    background: var(--color-ink); color: var(--color-paper); border-color: var(--color-ink);
+    box-shadow: 0 2px 0 0 var(--color-ink); transform: translate(-1px, -1px);
+  }
+  .btn-primary:hover {
+    background: var(--color-accent); color: var(--color-paper);
+    border-color: var(--color-accent); transform: translate(0, 0); box-shadow: none;
+  }
+  .btn-danger { color: var(--color-accent); border-color: var(--color-rule); }
+  .btn-danger:hover { background: var(--color-accent); color: var(--color-paper); border-color: var(--color-accent); }
   .search {
-    border: 1px solid var(--border); background: var(--bg); border-radius: 8px;
-    padding: 6px 10px; width: 240px; max-width: 100%;
+    border: 1px solid var(--color-rule); background: var(--color-paper);
+    border-radius: 0; padding: 6px 10px; width: 250px; max-width: 100%;
+    font-family: var(--font-mono); font-size: 12px;
   }
+  .search:focus { outline: none; border-color: var(--color-ink); }
+
+  /* Grant cards */
   .cards {
-    display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
-    gap: 12px; margin-bottom: 16px;
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+    gap: 12px; margin-bottom: 20px;
   }
   .card {
-    background: var(--card); border: 1px solid var(--border); border-radius: 12px;
-    padding: 14px; text-align: left; cursor: pointer; transition: border-color .15s;
+    background: var(--color-paper); border: 1px solid var(--color-rule);
+    border-top: 2px solid var(--color-rule); border-radius: 0;
+    padding: 14px 15px; text-align: left; cursor: pointer;
+    transition: border-color 140ms ease, background 140ms ease, transform 120ms ease;
   }
-  .card:hover { border-color: var(--muted); }
-  .card.active { border-color: var(--primary); box-shadow: 0 0 0 1px var(--primary); }
-  .card-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 12px; }
-  .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
-  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-variant-numeric: tabular-nums; }
-  .big { font-size: 19px; font-weight: 650; margin-top: 6px; }
-  .bar-bg { height: 6px; border-radius: 99px; background: var(--accent); overflow: hidden; margin-top: 8px; }
-  .bar-fg { height: 100%; border-radius: 99px; }
-  .card-foot { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); margin-top: 8px; }
+  .card:hover { border-color: var(--color-ink); background: var(--color-paper-warm); }
+  .card.active {
+    border-color: var(--color-ink); border-top: 3px solid var(--color-accent);
+    background: var(--color-paper-warm); box-shadow: 0 2px 0 0 var(--color-ink);
+  }
+  .card-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 12.5px; }
+  .dot { width: 8px; height: 8px; border-radius: 999px; display: inline-block; flex-shrink: 0; }
+  .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+  .big {
+    font-family: var(--font-display); font-size: 1.65rem; font-weight: 400;
+    line-height: 1.1; margin-top: 7px; letter-spacing: -0.01em; color: var(--color-ink);
+  }
+  .bar-bg { height: 5px; border-radius: 0; background: var(--color-paper-deep); overflow: hidden; margin-top: 9px; }
+  .bar-fg { height: 100%; border-radius: 0; }
+  .card-foot {
+    display: flex; justify-content: space-between; align-items: baseline; gap: 6px;
+    font-family: var(--font-mono); font-size: 11px; color: var(--color-ink-muted); margin-top: 9px;
+  }
+
+  /* Toolbar & Panels */
   .toolbar {
     display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
-    gap: 10px; background: var(--card); border: 1px solid var(--border);
-    border-radius: 12px; padding: 10px 12px; margin-bottom: 14px;
+    gap: 10px; background: var(--color-paper-warm); border: 1px solid var(--color-rule);
+    border-radius: 0; padding: 10px 12px; margin-bottom: 16px;
   }
   .panel {
-    background: var(--card); border: 1px solid var(--border); border-radius: 12px;
-    padding: 16px; margin-bottom: 16px; overflow-x: auto;
+    background: var(--color-paper); border: 1px solid var(--color-rule);
+    border-radius: 0; padding: 18px 20px; margin-bottom: 18px; overflow-x: auto;
   }
-  .panel h2 { margin: 0 0 4px; font-size: 15px; font-weight: 650; }
+  .panel h2 {
+    margin: 0 0 4px; font-family: var(--font-display); font-size: 1.45rem;
+    font-weight: 400; letter-spacing: -0.01em; color: var(--color-ink);
+  }
+  .panel h2::before {
+    content: "§ "; font-family: var(--font-display); font-style: italic;
+    color: var(--color-accent); margin-right: 2px;
+  }
   .chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
   .chip {
-    display: inline-flex; align-items: center; gap: 5px; font-size: 12px;
-    background: var(--accent); border-radius: 99px; padding: 3px 9px;
+    display: inline-flex; align-items: center; gap: 6px;
+    font-family: var(--font-mono); font-size: 11px; text-transform: uppercase;
+    letter-spacing: 0.06em; background: var(--color-paper);
+    border: 1px solid var(--color-ink); border-radius: 0; padding: 3px 8px;
   }
-  .chip button { border: none; background: transparent; cursor: pointer; padding: 0; color: var(--muted); }
-  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  .chip button { border: none; background: transparent; cursor: pointer; padding: 0; color: var(--color-accent); font-weight: 600; }
+
+  /* Tables */
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
   th {
-    text-align: left; color: var(--muted); font-weight: 600; padding: 8px 8px;
-    border-bottom: 1px solid var(--border); white-space: nowrap;
+    text-align: left; font-family: var(--font-mono); font-size: 10.5px;
+    letter-spacing: 0.1em; text-transform: uppercase; color: var(--color-ink-muted);
+    font-weight: 500; padding: 9px 8px; background: var(--color-paper-warm);
+    border-top: 1px solid var(--color-rule); border-bottom: 1px solid var(--color-ink);
+    white-space: nowrap;
   }
   th.num, td.num { text-align: right; }
   th.sortable { cursor: pointer; }
-  td { padding: 7px 8px; border-top: 1px solid var(--border); vertical-align: middle; }
-  tbody tr:hover { background: var(--accent); }
+  th.sortable:hover { color: var(--color-accent); }
+  td { padding: 7px 8px; border-top: 1px solid var(--color-rule-soft); vertical-align: middle; }
+  tbody tr:hover { background: var(--color-paper-warm); }
   .clickable { cursor: pointer; }
+
+  /* Badges — GrantKit manuscript proofreader style */
   .badge {
-    display: inline-block; padding: 2px 6px; border-radius: 5px;
-    font-size: 11px; font-weight: 600;
+    display: inline-flex; align-items: center; gap: 4px;
+    font-family: var(--font-mono); font-size: 10.5px; font-weight: 500;
+    letter-spacing: 0.08em; text-transform: uppercase;
+    padding: 2px 6px; border-radius: 0; border: 1px solid var(--color-rule);
+    background: var(--color-paper-warm); color: var(--color-ink-muted);
   }
-  .b-pass { background: color-mix(in srgb, var(--success) 16%, transparent); color: var(--success); }
-  .b-warn { background: color-mix(in srgb, var(--warning) 18%, transparent); color: var(--warning); }
-  .b-err  { background: color-mix(in srgb, var(--error) 18%, transparent); color: var(--error); }
-  .stack-bar { display: flex; height: 12px; width: 160px; background: var(--accent); border-radius: 4px; overflow: hidden; }
+  .b-pass { border-color: var(--color-success); background: rgba(79, 107, 62, 0.10); color: var(--color-success); }
+  .b-warn { border-color: var(--color-warning); background: var(--color-mark-soft); color: var(--color-ink); }
+  .b-err  { border-color: var(--color-accent); background: var(--color-accent-soft); color: var(--color-accent-deep); }
+  :root[data-theme="dark"] .b-warn { color: var(--color-warning); }
+  :root[data-theme="dark"] .b-err { color: var(--color-danger); }
+
+  .stack-bar { display: flex; height: 10px; width: 160px; background: var(--color-paper-deep); border-radius: 0; overflow: hidden; }
   .audit-pill {
-    display: inline-flex; gap: 8px; align-items: center; padding: 5px 10px;
-    border-radius: 8px; border: 1px solid var(--border); background: var(--card);
-    cursor: pointer; font-size: 12px;
+    display: inline-flex; gap: 6px; align-items: center; padding: 4px 9px;
+    border-radius: 0; border: 1px solid var(--color-rule); background: var(--color-paper);
+    cursor: pointer; font-family: var(--font-mono); font-size: 11px;
   }
-  .btn-sm { padding: 3px 7px; font-size: 11px; border-radius: 6px; }
-  .btn-primary { background: var(--primary); color: var(--primary-fg); border-color: var(--primary); }
-  .btn-danger { color: var(--error); }
-  .live-bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 6px; }
+  .audit-pill:hover { border-color: var(--color-ink); }
+  .live-bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 10px; }
+
+  /* Modal dialog */
   dialog.gk-dialog {
-    background: var(--card); color: var(--fg); border: 1px solid var(--border);
-    border-radius: 12px; padding: 18px; width: 480px; max-width: calc(100vw - 24px);
-    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.25);
+    background: var(--color-paper); color: var(--color-ink);
+    border: 1px solid var(--color-ink); border-top: 3px solid var(--color-accent);
+    border-radius: 0; padding: 20px 22px; width: 490px; max-width: calc(100vw - 24px);
+    box-shadow: 0 24px 48px -20px rgba(26, 20, 14, 0.35);
   }
-  dialog.gk-dialog::backdrop { background: rgba(15, 23, 42, 0.55); }
-  .gk-form { display: grid; gap: 10px; margin-top: 10px; }
-  .gk-form label { display: grid; gap: 4px; font-size: 12px; font-weight: 500; }
+  dialog.gk-dialog::backdrop { background: rgba(26, 20, 14, 0.45); }
+  .gk-form { display: grid; gap: 11px; margin-top: 12px; }
+  .gk-form label {
+    display: grid; gap: 4px; font-family: var(--font-mono); font-size: 10.5px;
+    letter-spacing: 0.1em; text-transform: uppercase; color: var(--color-ink-muted);
+  }
   .gk-form input, .gk-form select {
-    border: 1px solid var(--border); background: var(--bg); color: var(--fg);
-    border-radius: 8px; padding: 7px 9px; font-size: 13px; width: 100%;
+    border: 1px solid var(--color-rule); background: var(--color-paper); color: var(--color-ink);
+    border-radius: 0; padding: 7px 9px; font-family: var(--font-body); font-size: 13px;
+    text-transform: none; letter-spacing: 0; width: 100%;
   }
+  .gk-form input:focus, .gk-form select:focus { outline: none; border-color: var(--color-ink); }
   .gk-form-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-  .gk-dialog-foot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
+  .gk-dialog-foot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
   .gk-err-box {
-    padding: 8px 10px; border-radius: 8px; font-size: 12px;
-    background: color-mix(in srgb, var(--error) 14%, transparent); color: var(--error);
+    padding: 8px 10px; border-radius: 0; border-left: 2px solid var(--color-accent);
+    font-family: var(--font-mono); font-size: 11.5px;
+    background: var(--color-accent-soft); color: var(--color-accent-deep);
   }
   .toast {
-    position: fixed; right: 18px; bottom: 18px; z-index: 99;
-    background: var(--fg); color: var(--bg); padding: 9px 14px; border-radius: 8px;
-    font-size: 12px; font-weight: 500; box-shadow: 0 8px 24px rgba(0,0,0,0.25);
+    position: fixed; right: 20px; bottom: 20px; z-index: 99;
+    background: var(--color-ink); color: var(--color-paper);
+    border-left: 3px solid var(--color-accent); padding: 10px 14px; border-radius: 0;
+    font-family: var(--font-mono); font-size: 11.5px;
+    box-shadow: 0 10px 28px rgba(26, 20, 14, 0.28);
+  }
+  .colophon {
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline;
+    gap: 10px; font-family: var(--font-mono); font-size: 11px; color: var(--color-ink-faint);
   }
   .hidden { display: none; }
 </style>
 </head>
 <body>
 <div class="wrap">
-  <header class="header">
-    <div>
-      <h1 id="page-title">Grant Allocation Explorer</h1>
-      <div class="sub">Generated by GrantKit Ledger · Click any grant card, month bar, or payee row to filter</div>
-      <div id="live-bar" class="live-bar hidden">
-        <span id="live-badge" class="badge b-pass">Live SQLite</span>
-        <button class="btn btn-sm" onclick="refreshFromServer()">Refresh</button>
-        <button class="btn btn-sm" onclick="downloadExport('html')">Export HTML</button>
-        <button class="btn btn-sm" onclick="downloadExport('beancount')">Export Beancount</button>
-      </div>
+  <div class="masthead">
+    <div class="brand">
+      <span class="brand-wordmark">GrantKit</span>
+      <span class="brand-section" aria-hidden="true">&sect;</span>
+      <span class="eyebrow">Post-Award Grant Ledger</span>
     </div>
     <div class="controls">
       <div id="scenario-seg" class="seg"></div>
@@ -466,7 +616,20 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
       <div id="fund-seg" class="seg hidden"></div>
       <button id="btn-unpaid" class="btn" onclick="toggleUnpaid()">Unpaid only</button>
       <button id="audit-pill" class="audit-pill" onclick="setTab('checks')"></button>
-      <button class="btn" onclick="toggleTheme()" title="Toggle light/dark theme">Theme</button>
+      <button class="btn" onclick="toggleTheme()" title="Toggle paper / dark theme">Theme</button>
+    </div>
+  </div>
+
+  <header class="header">
+    <div>
+      <h1 id="page-title">Grant Allocation Explorer</h1>
+      <div class="sub">Click any grant card, month bar, or payee row to filter across views</div>
+      <div id="live-bar" class="live-bar hidden">
+        <span id="live-badge" class="badge b-pass">Live SQLite</span>
+        <button class="btn btn-sm" onclick="refreshFromServer()">Refresh</button>
+        <button class="btn btn-sm" onclick="downloadExport('html')">Export HTML</button>
+        <button class="btn btn-sm" onclick="downloadExport('beancount')">Export Beancount</button>
+      </div>
     </div>
   </header>
 
@@ -492,10 +655,16 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
 
   <section id="main-panel" class="panel"></section>
   <section id="drill-panel" class="panel hidden"></section>
+
+  <hr class="rule-double" />
+  <footer class="colophon">
+    <span>GrantKit &middot; Post-Award Grant Accounting &amp; Audit Ledger</span>
+    <span>Exact integer-cent SQLite + Beancount invariants</span>
+  </footer>
 </div>
 
 <dialog id="alloc-dialog" class="gk-dialog">
-  <h2 id="dlg-title" style="margin:0;font-size:16px;">Assign Transaction to Grant</h2>
+  <h2 id="dlg-title" style="margin:0;font-family:var(--font-display);font-size:1.5rem;font-weight:400;">Assign Transaction to Grant</h2>
   <div id="dlg-meta" class="sub"></div>
   <div id="dlg-error" class="gk-err-box hidden" style="margin-top:8px;"></div>
   <form id="alloc-form" class="gk-form" onsubmit="submitAllocForm(event)">
@@ -719,7 +888,7 @@ function renderCards(allRows) {
         </span>
         <span class="mono" style="color:${pctColor};font-weight:650;">${rawPct.toFixed(1)}%</span>
       </div>
-      <div class="big mono">${esc(fmtMoney(alloc, g.currency))} <span style="font-size:12px;font-weight:400;color:var(--muted);">/ ${esc(fmtShort(g.award, g.currency))}</span></div>
+      <div class="big">${esc(fmtMoney(alloc, g.currency))} <span class="mono" style="font-size:11.5px;font-weight:400;color:var(--muted);">/ ${esc(fmtShort(g.award, g.currency))}</span></div>
       <div class="bar-bg"><div class="bar-fg" style="width:${barW}%;background:${barColor}"></div></div>
       <div class="card-foot">
         <span>${esc(g.fund)} · ${esc(g.start_date.slice(0,7))} &rarr; ${esc(g.end_date.slice(0,7))}</span>
@@ -752,7 +921,7 @@ function renderTimeline(allRows, filtered) {
     const ticks = [0, 0.25, 0.5, 0.75, 1].map(f => {
       const y = pT + plotH * (1 - f);
       return `<line x1="${pL}" y1="${y}" x2="${W-pR}" y2="${y}" stroke="var(--border)" stroke-dasharray="${f===0?'':'3,3'}" />
-              <text x="${pL-8}" y="${y+4}" text-anchor="end" font-size="12" fill="var(--muted)">${esc(fmtShort(maxVal*f, cur))}</text>`;
+              <text x="${pL-8}" y="${y+4}" text-anchor="end" font-family="var(--font-mono)" font-size="11" fill="var(--muted)">${esc(fmtShort(maxVal*f, cur))}</text>`;
     }).join('');
 
     const bars = months.map((m, mi) => {
@@ -767,19 +936,19 @@ function renderTimeline(allRows, filtered) {
         if (v < 0.005) return '';
         const h = (v / maxVal) * plotH;
         y -= h;
-        return `<rect x="${x}" y="${y}" width="${barW}" height="${Math.max(1, h)}" fill="${gColor(gi)}" opacity="${state.month && !sel ? 0.35 : 0.92}" rx="1.5">
+        return `<rect x="${x}" y="${y}" width="${barW}" height="${Math.max(1, h)}" fill="${gColor(gi)}" opacity="${state.month && !sel ? 0.35 : 0.92}">
           <title>${escM} · ${esc(LEDGER.grants[gi].name)}: ${esc(fmtMoney(v, cur))} (month net ${esc(fmtMoney(tot, cur))})</title>
         </rect>`;
       }).join('');
       if (posSum < 0.005 && tot <= -0.005) {
-        segs = `<rect x="${x}" y="${pT + plotH - 4}" width="${barW}" height="4" fill="var(--error)" opacity="${state.month && !sel ? 0.35 : 0.9}" rx="1.5">
+        segs = `<rect x="${x}" y="${pT + plotH - 4}" width="${barW}" height="4" fill="var(--error)" opacity="${state.month && !sel ? 0.35 : 0.9}">
           <title>${escM}: net credit ${esc(fmtMoney(tot, cur))}</title>
         </rect>`;
       }
       return `<g class="clickable" onclick="toggleMonthIdx(${mIdx})">
-        <rect x="${x-3}" y="${pT}" width="${barW+6}" height="${plotH}" fill="${sel ? 'var(--accent)' : 'transparent'}" opacity="${sel ? 0.5 : 0}" rx="4"><title>${escM}: ${esc(fmtMoney(tot, cur))}</title></rect>
+        <rect x="${x-3}" y="${pT}" width="${barW+6}" height="${plotH}" fill="${sel ? 'var(--color-accent-soft)' : 'transparent'}" stroke="${sel ? 'var(--color-accent)' : 'none'}" stroke-width="1"><title>${escM}: ${esc(fmtMoney(tot, cur))}</title></rect>
         ${segs}
-        <text x="${x+barW/2}" y="${H-12}" text-anchor="middle" font-size="12" fill="${sel ? 'var(--fg)' : 'var(--muted)'}" font-weight="${sel ? 650 : 400}" transform="rotate(-35 ${x+barW/2} ${H-12})">${esc(m.slice(2))}</text>
+        <text x="${x+barW/2}" y="${H-12}" text-anchor="middle" font-family="var(--font-mono)" font-size="11" fill="${sel ? 'var(--color-accent)' : 'var(--muted)'}" font-weight="${sel ? 600 : 400}" transform="rotate(-35 ${x+barW/2} ${H-12})">${esc(m.slice(2))}</text>
       </g>`;
     }).join('');
 
