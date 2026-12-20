@@ -744,17 +744,10 @@ function defaultCur() {
 function fmtMoney(n, cur) {
   const c = (cur || 'USD').toUpperCase();
   const sym = SYM[c] || (c + ' ');
-  const val = Math.abs(n) < 0.005 ? 0 : n;
+  const rounded = Math.round(Number(n) || 0);
+  const val = Object.is(rounded, -0) ? 0 : rounded;
   const sign = val < 0 ? '-' : '';
-  return sign + sym + Math.abs(val).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-}
-function fmtShort(n, cur) {
-  const c = (cur || 'USD').toUpperCase();
-  const sym = SYM[c] || (c + ' ');
-  const val = Math.abs(n) < 0.005 ? 0 : n;
-  const sign = val < 0 ? '-' : '';
-  const a = Math.abs(val);
-  return sign + sym + (a >= 1000 ? (a/1000).toFixed(1) + 'k' : (a > 0 && a < 1 ? a.toFixed(2) : a.toFixed(0)));
+  return sign + sym + Math.abs(val).toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 0 });
 }
 function gColor(i) { return COLORS[i % COLORS.length]; }
 function toggleTheme() {
@@ -871,14 +864,14 @@ function renderCards(allRows) {
     let footColor = 'var(--muted)';
     if (isOver) {
       footColor = 'var(--error)';
-      footRight = fmtShort(alloc - g.award, g.currency) + ' over' + (hasUnp ? ' · ' + fmtShort(unp, g.currency) + ' unpaid' : '');
+      footRight = fmtMoney(alloc - g.award, g.currency) + ' over' + (hasUnp ? ' · ' + fmtMoney(unp, g.currency) + ' unpaid' : '');
     } else if (hasUnp) {
       footColor = 'var(--warning)';
-      footRight = fmtShort(unp, g.currency) + ' unpaid';
+      footRight = fmtMoney(unp, g.currency) + ' unpaid';
     } else if (rem >= 0.005) {
-      footRight = fmtShort(rem, g.currency) + ' left';
+      footRight = fmtMoney(rem, g.currency) + ' left';
     } else {
-      footRight = fmtShort(0, g.currency) + ' left';
+      footRight = fmtMoney(0, g.currency) + ' left';
     }
     return `<button class="card ${active}" onclick="toggleGrant(${i})">
       <div class="card-top">
@@ -888,7 +881,7 @@ function renderCards(allRows) {
         </span>
         <span class="mono" style="color:${pctColor};font-weight:650;">${rawPct.toFixed(1)}%</span>
       </div>
-      <div class="big">${esc(fmtMoney(alloc, g.currency))} <span class="mono" style="font-size:11.5px;font-weight:400;color:var(--muted);">/ ${esc(fmtShort(g.award, g.currency))}</span></div>
+      <div class="big">${esc(fmtMoney(alloc, g.currency))} <span class="mono" style="font-size:11.5px;font-weight:400;color:var(--muted);">/ ${esc(fmtMoney(g.award, g.currency))}</span></div>
       <div class="bar-bg"><div class="bar-fg" style="width:${barW}%;background:${barColor}"></div></div>
       <div class="card-foot">
         <span>${esc(g.fund)} · ${esc(g.start_date.slice(0,7))} &rarr; ${esc(g.end_date.slice(0,7))}</span>
@@ -914,14 +907,14 @@ function renderTimeline(allRows, filtered) {
     for (const m of months) map[m] = LEDGER.grants.map(() => 0);
     for (const r of cRows) if (r.month && Math.abs(r.alloc_amt) >= 0.005) map[r.month][r.grant_idx] += r.alloc_amt;
     const maxVal = Math.max(100, ...months.map(m => map[m].reduce((a, b) => a + Math.max(0, b), 0)));
-    const W = Math.max(720, months.length * 36 + 80), H = 250, pL = 66, pR = 16, pT = 18, pB = 46;
+    const W = Math.max(740, months.length * 36 + 96), H = 250, pL = 82, pR = 16, pT = 18, pB = 46;
     const plotW = W - pL - pR, plotH = H - pT - pB;
     const step = plotW / Math.max(1, months.length), barW = Math.max(14, step - 8);
 
     const ticks = [0, 0.25, 0.5, 0.75, 1].map(f => {
       const y = pT + plotH * (1 - f);
       return `<line x1="${pL}" y1="${y}" x2="${W-pR}" y2="${y}" stroke="var(--border)" stroke-dasharray="${f===0?'':'3,3'}" />
-              <text x="${pL-8}" y="${y+4}" text-anchor="end" font-family="var(--font-mono)" font-size="11" fill="var(--muted)">${esc(fmtShort(maxVal*f, cur))}</text>`;
+              <text x="${pL-8}" y="${y+4}" text-anchor="end" font-family="var(--font-mono)" font-size="11" fill="var(--muted)">${esc(fmtMoney(maxVal*f, cur))}</text>`;
     }).join('');
 
     const bars = months.map((m, mi) => {
@@ -1192,7 +1185,7 @@ function populateDialogGrants(currency, selectedGrantId) {
   const other = [];
   LEDGER.grants.forEach((g, i) => {
     const rem = g.award - allocByGrant[i];
-    const label = `${g.name} (${g.grant_id} · ${g.currency} · ${fmtShort(rem, g.currency)} left · ${g.start_date.slice(0,7)}→${g.end_date.slice(0,7)})`;
+    const label = `${g.name} (${g.grant_id} · ${g.currency} · ${fmtMoney(rem, g.currency)} left · ${g.start_date.slice(0,7)}→${g.end_date.slice(0,7)})`;
     const opt = `<option value="${esc(g.grant_id)}"${g.grant_id === selectedGrantId ? ' selected' : ''}>${esc(label)}</option>`;
     if (!currency || g.currency === currency) matching.push(opt);
     else other.push(opt);
