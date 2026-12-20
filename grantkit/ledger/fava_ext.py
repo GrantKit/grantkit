@@ -298,7 +298,7 @@ def build_fava_report(
                 "errors": check_res.errors,
                 "warnings": check_res.warnings,
                 "passed": sum(1 for i in check_res.items if i.level == "pass"),
-                "items": check_items,
+                "findings": check_items,
             },
         }
     except LedgerError as exc:

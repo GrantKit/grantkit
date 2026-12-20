@@ -3705,6 +3705,7 @@ def test_beancount_queries_and_fava_extension(tmp_path: Path) -> None:
     assert rep["active_scenario"] == "s1"
     assert len(rep["grants"]) == 2
     assert rep["checks"]["errors"] == 0
+    assert len(rep["checks"]["findings"]) > 0
     assert {pt["currency"] for pt in rep["payee_tables"]} == {"USD", "GBP"}
 
     # Fava extension Beancount-only fallback when no DB configured
