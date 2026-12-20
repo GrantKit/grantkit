@@ -69,14 +69,12 @@ def _collect_viewer_payload(
         else "'USD'"
     )
 
-    grant_rows = conn.execute(
-        f"""
+    grant_rows = conn.execute(f"""
         SELECT grant_id, name, funder, fund, start_date, end_date,
                award_cents, indirect_rate_bps, {g_cur_expr} AS currency, status
         FROM grants
         ORDER BY currency, start_date, grant_id
-        """
-    ).fetchall()
+        """).fetchall()
     grants = [
         {
             "grant_id": str(r["grant_id"] or ""),
@@ -106,15 +104,13 @@ def _collect_viewer_payload(
         if not scenarios:
             scenarios = ["default"]
 
-    tx_rows = conn.execute(
-        f"""
+    tx_rows = conn.execute(f"""
         SELECT tx_id, source, fund, service_date, service_month, paid_date,
                status, tx_type, {account_col} AS account, payee, description,
                cost_cents, is_direct_cash, {t_cur_expr} AS currency
         FROM transactions
         ORDER BY service_date, tx_id
-        """
-    ).fetchall()
+        """).fetchall()
 
     tx_by_id: dict[str, dict[str, Any]] = {}
     payee_canon: dict[str, str] = {}

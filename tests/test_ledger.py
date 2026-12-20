@@ -130,8 +130,7 @@ def test_legacy_qb_account_schema_supported(tmp_path: Path):
     db_path = tmp_path / "legacy.db"
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
-    conn.executescript(
-        """
+    conn.executescript("""
         CREATE TABLE grants (
             grant_id TEXT PRIMARY KEY,
             name TEXT NOT NULL,
@@ -195,8 +194,7 @@ def test_legacy_qb_account_schema_supported(tmp_path: Path):
         INSERT INTO allocations (tx_id, grant_id, scenario, budget_line, amount_cents, tier)
         VALUES ('TX-1', 'grant-legacy', 'default', 'Cloud', 250000, 'direct');
         INSERT INTO source_tieouts VALUES ('legacy_qbo', 250000, 250000, 0, 1, 'OK');
-        """
-    )
+        """)
     conn.commit()
     try:
         res = check_ledger(conn)
@@ -1752,8 +1750,7 @@ def test_minimal_legacy_schema_payroll_variants_and_exact_tie(tmp_path: Path):
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     try:
-        conn.executescript(
-            """
+        conn.executescript("""
             CREATE TABLE grants (
                 grant_id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
@@ -1800,8 +1797,7 @@ def test_minimal_legacy_schema_payroll_variants_and_exact_tie(tmp_path: Path):
                 row_count INTEGER NOT NULL,
                 status TEXT NOT NULL
             );
-            """
-        )
+            """)
         conn.execute(
             "INSERT INTO grants VALUES "
             "('g-min','Minimal Grant','Funder','main','2026-01-01',"
@@ -3153,8 +3149,7 @@ def test_cross_currency_fte_warning_and_error(tmp_path: Path) -> None:
 
         # Multi-currency Beancount declares both USD & GBP and tags grants,
         # while ignoring excluded duplicate currencies and stripping whitespace.
-        conn.execute(
-            """
+        conn.execute("""
             INSERT INTO transactions (
                 tx_id, source, fund, period, service_date, service_month,
                 paid_date, status, tx_type, account, payee, description,
@@ -3166,14 +3161,11 @@ def test_cross_currency_fte_warning_and_error(tmp_path: Path) -> None:
                 ('WS-CUR-1', 'qbo', 'US', '2026-Q3', '2026-09-20', '2026-09',
                  '2026-09-20', 'PAID', 'expense', 'Cloud', 'Vendor', 'Spaces',
                  2500, 1, '   ')
-            """
-        )
-        conn.execute(
-            """
+            """)
+        conn.execute("""
             INSERT INTO excluded_transactions (tx_id, duplicate_of, reason)
             VALUES ('EXCL-EUR-1', 'US-PAY-1', 'Duplicate in EUR')
-            """
-        )
+            """)
         conn.commit()
         bc_path = export_beancount(
             conn, tmp_path / "multi.beancount", "ok_split"

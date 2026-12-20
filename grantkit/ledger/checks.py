@@ -171,14 +171,12 @@ def _check_source_tieouts(conn: sqlite3.Connection) -> list[CheckItem]:
     sha_expr = "source_sha256" if has_sha else "'' AS source_sha256"
     path_expr = "source_path" if has_path else "'' AS source_path"
 
-    rows = conn.execute(
-        f"""
+    rows = conn.execute(f"""
         SELECT source_name, expected_cents, ingested_cents,
                diff_cents, row_count, status, {sha_expr}, {path_expr}
         FROM source_tieouts
         ORDER BY source_name
-        """
-    ).fetchall()
+        """).fetchall()
     errors: list[CheckItem] = []
     unverified_count = 0
     for row in rows:
@@ -475,14 +473,12 @@ def _check_excluded_tx_not_allocated(
 def _check_exclusion_chains(conn: sqlite3.Connection) -> list[CheckItem]:
     if not has_table(conn, "excluded_transactions"):
         return []
-    rows = conn.execute(
-        """
+    rows = conn.execute("""
         SELECT e1.tx_id, e1.duplicate_of
         FROM excluded_transactions e1
         JOIN excluded_transactions e2 ON e2.tx_id = e1.duplicate_of
         ORDER BY e1.tx_id
-        """
-    ).fetchall()
+        """).fetchall()
     return [
         CheckItem(
             level="error",
@@ -532,8 +528,7 @@ def _check_person_month_cap(
             ).fetchall()
         ]
 
-    payroll_rows = conn.execute(
-        f"""
+    payroll_rows = conn.execute(f"""
         SELECT payee, service_month, {cur_expr} AS currency, cost_cents
         FROM transactions
         WHERE lower(tx_type) IN ('payroll', 'payroll_w2', 'payroll_1099')
@@ -542,8 +537,7 @@ def _check_person_month_cap(
           AND service_month != ''
           {exclude_clause}
         ORDER BY payee, service_month, tx_id
-        """
-    ).fetchall()
+        """).fetchall()
 
     payroll_map: dict[tuple[str, str, str], int] = defaultdict(int)
     display_name: dict[str, str] = {}
@@ -694,8 +688,7 @@ def _check_cross_currency_fte(
             ).fetchall()
         ]
 
-    payroll_rows = conn.execute(
-        f"""
+    payroll_rows = conn.execute(f"""
         SELECT payee, service_month,
                upper(COALESCE(NULLIF(trim(currency), ''), 'USD')) AS currency,
                cost_cents
@@ -705,8 +698,7 @@ def _check_cross_currency_fte(
           AND trim(payee) != ''
           AND service_month != ''
           {exclude_clause}
-        """
-    ).fetchall()
+        """).fetchall()
 
     payroll_map: dict[tuple[str, str, str], int] = defaultdict(int)
     display_name: dict[str, str] = {}
@@ -943,13 +935,11 @@ def _check_indirect_cap(
         if has_column(conn, "grants", "currency")
         else "'USD' AS currency"
     )
-    grants = conn.execute(
-        f"""
+    grants = conn.execute(f"""
         SELECT grant_id, name, indirect_rate_bps, {g_base_expr}, {g_cur_expr}
         FROM grants
         ORDER BY grant_id
-        """
-    ).fetchall()
+        """).fetchall()
 
     errors: list[CheckItem] = []
     for scen in scenarios:
@@ -1458,8 +1448,7 @@ def _check_cross_source_duplicates(
         if has_column(conn, "transactions", "currency")
         else "'USD'"
     )
-    rows = conn.execute(
-        f"""
+    rows = conn.execute(f"""
         SELECT tx_id, source, payee, service_date, paid_date, cost_cents,
                {tx_cur_expr} AS currency
         FROM transactions
@@ -1469,8 +1458,7 @@ def _check_cross_source_duplicates(
           AND (paid_date != '' OR service_date != '')
           {exclude_clause}
         ORDER BY COALESCE(NULLIF(paid_date, ''), service_date), source, tx_id
-        """
-    ).fetchall()
+        """).fetchall()
 
     buckets: dict[
         tuple[str, int, str],
@@ -1619,8 +1607,7 @@ def _check_budget_line_variance(
 ) -> list[CheckItem]:
     if not has_table(conn, "grant_budget_lines"):
         return []
-    declared = conn.execute(
-        """
+    declared = conn.execute("""
         SELECT
             gbl.grant_id,
             gbl.budget_line,
@@ -1630,8 +1617,7 @@ def _check_budget_line_variance(
         FROM grant_budget_lines gbl
         JOIN grants g ON g.grant_id = gbl.grant_id
         ORDER BY gbl.grant_id, gbl.budget_line
-        """
-    ).fetchall()
+        """).fetchall()
     if not declared:
         return []
 
