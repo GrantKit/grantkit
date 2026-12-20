@@ -490,7 +490,7 @@ function fmtShort(n, cur) {
   const val = Math.abs(n) < 0.005 ? 0 : n;
   const sign = val < 0 ? '-' : '';
   const a = Math.abs(val);
-  return sign + sym + (a >= 1000 ? (a/1000).toFixed(1) + 'k' : a.toFixed(0));
+  return sign + sym + (a >= 1000 ? (a/1000).toFixed(1) + 'k' : (a > 0 && a < 1 ? a.toFixed(2) : a.toFixed(0)));
 }
 function gColor(i) { return COLORS[i % COLORS.length]; }
 function toggleTheme() {
@@ -595,7 +595,7 @@ function renderCards(allRows) {
   document.getElementById('grant-cards').innerHTML = visible.map(({ g, i, alloc, unp }) => {
     const rawPct = g.award > 0 ? (alloc / g.award) * 100 : (alloc >= 0.005 ? 100 : 0);
     const barW = Math.max(0, Math.min(100, rawPct));
-    const isOver = g.award > 0 && (alloc - g.award) >= 0.005;
+    const isOver = (alloc - g.award) >= 0.005;
     const rem = g.award - alloc;
     const hasUnp = Math.abs(unp) >= 0.005;
     const active = state.grantIdx === i ? 'active' : '';
@@ -622,7 +622,7 @@ function renderCards(allRows) {
         </span>
         <span class="mono" style="color:${pctColor};font-weight:650;">${rawPct.toFixed(1)}%</span>
       </div>
-      <div class="big mono">${fmtMoney(alloc, g.currency)} <span style="font-size:12px;font-weight:400;color:var(--muted);">/ ${fmtShort(g.award, g.currency)}</span></div>
+      <div class="big mono">${esc(fmtMoney(alloc, g.currency))} <span style="font-size:12px;font-weight:400;color:var(--muted);">/ ${esc(fmtShort(g.award, g.currency))}</span></div>
       <div class="bar-bg"><div class="bar-fg" style="width:${barW}%;background:${barColor}"></div></div>
       <div class="card-foot">
         <span>${esc(g.fund)} · ${esc(g.start_date.slice(0,7))} &rarr; ${esc(g.end_date.slice(0,7))}</span>
@@ -689,7 +689,7 @@ function renderTimeline(allRows, filtered) {
     const shownTot = filtered.filter(r => r.currency === cur).reduce((s, r) => s + r.alloc_amt, 0);
     return `<div style="margin-bottom:18px;">
       <h2>Monthly Grant Allocations (${esc(cur)})</h2>
-      <div class="sub">Allocated shown: <strong class="mono">${fmtMoney(shownTot, cur)}</strong> · Click any bar to filter by service month</div>
+      <div class="sub">Allocated shown: <strong class="mono">${esc(fmtMoney(shownTot, cur))}</strong> · Click any bar to filter by service month</div>
       <div style="overflow-x:auto;margin-top:8px;"><svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">${ticks}${bars}</svg></div>
     </div>`;
   }).join('');
@@ -724,15 +724,15 @@ function renderPayees(filtered) {
       }).join('');
       const cols = cGrants.map(({ i }) => {
         const v = x.byG[i] || 0;
-        return `<td class="num mono">${Math.abs(v) >= 0.005 ? fmtMoney(v, cur) : '—'}</td>`;
+        return `<td class="num mono">${Math.abs(v) >= 0.005 ? esc(fmtMoney(v, cur)) : '—'}</td>`;
       }).join('');
       const un = unMap[x.pidx] || 0;
       return `<tr class="clickable" onclick="togglePayeeIdx(${x.pidx})">
         <td><strong>${esc(x.payee)}</strong> <span style="color:var(--muted)">(${x.cnt})</span></td>
         <td><div class="stack-bar">${segs}</div></td>
         ${cols}
-        <td class="num mono"><strong>${fmtMoney(x.tot, cur)}</strong></td>
-        <td class="num mono" style="color:var(--muted)">${Math.abs(un) >= 0.005 ? fmtMoney(un, cur) : '—'}</td>
+        <td class="num mono"><strong>${esc(fmtMoney(x.tot, cur))}</strong></td>
+        <td class="num mono" style="color:var(--muted)">${Math.abs(un) >= 0.005 ? esc(fmtMoney(un, cur)) : '—'}</td>
       </tr>`;
     }).join('');
     return `<div style="margin-bottom:20px;">
@@ -761,9 +761,9 @@ function renderLines(filtered) {
     return `<tr>
       <td style="white-space:nowrap;"><span class="dot" style="background:${gColor(x.gi)};margin-right:6px;"></span>${esc(LEDGER.grants[x.gi].grant_id)}</td>
       <td>${esc(x.line)} <span style="color:var(--muted)">(${x.cnt})</span></td>
-      <td class="num mono">${fmtMoney(x.paid, x.cur)}</td>
-      <td class="num mono" style="color:${hasUnp ? 'var(--warning)' : 'var(--muted)'}">${hasUnp ? fmtMoney(x.unpaid, x.cur) : '—'}</td>
-      <td class="num mono"><strong>${fmtMoney(x.paid + x.unpaid, x.cur)}</strong></td>
+      <td class="num mono">${esc(fmtMoney(x.paid, x.cur))}</td>
+      <td class="num mono" style="color:${hasUnp ? 'var(--warning)' : 'var(--muted)'}">${hasUnp ? esc(fmtMoney(x.unpaid, x.cur)) : '—'}</td>
+      <td class="num mono"><strong>${esc(fmtMoney(x.paid + x.unpaid, x.cur))}</strong></td>
     </tr>`;
   }).join('');
   return `<h2>Budget Lines by Grant</h2><div class="sub">${list.length} lines</div>
@@ -793,8 +793,8 @@ function renderTxs(filtered, limit) {
       <td style="white-space:nowrap;"><strong>${esc(r.payee)}</strong></td>
       <td style="white-space:nowrap;"><span class="dot" style="background:${gColor(r.grant_idx)};margin-right:5px;"></span>${esc(r.grant_id)}</td>
       <td style="max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(r.line)}">${esc(r.line)}</td>
-      <td class="num mono" style="color:var(--muted)">${fmtMoney(r.tx_amt, r.currency)}</td>
-      <td class="num mono"><strong>${fmtMoney(r.alloc_amt, r.currency)}</strong></td>
+      <td class="num mono" style="color:var(--muted)">${esc(fmtMoney(r.tx_amt, r.currency))}</td>
+      <td class="num mono"><strong>${esc(fmtMoney(r.alloc_amt, r.currency))}</strong></td>
       <td class="num mono" style="color:var(--muted)">${pct}%</td>
       <td style="max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted);" title="${esc(r.note)}">${esc(r.note)}</td>
     </tr>`;
@@ -828,8 +828,8 @@ function renderUnassigned() {
     <td>${esc(u[5])}</td>
     <td><strong>${esc(LEDGER.payees[u[6]])}</strong></td>
     <td>${esc(u[7])}</td>
-    <td class="num mono" style="color:var(--muted)">${fmtMoney(u[8], u[4])}</td>
-    <td class="num mono"><strong>${fmtMoney(u[9], u[4])}</strong></td>
+    <td class="num mono" style="color:var(--muted)">${esc(fmtMoney(u[8], u[4]))}</td>
+    <td class="num mono"><strong>${esc(fmtMoney(u[9], u[4]))}</strong></td>
     <td style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted);" title="${esc(u[10])}">${esc(u[10])}</td>
   </tr>`).join('');
   return `<h2>Unassigned Direct-Cash Spend (${rows.length} rows · <span class="mono">${esc(totStr)}</span>)</h2>
