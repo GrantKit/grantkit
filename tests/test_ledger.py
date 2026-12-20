@@ -2219,9 +2219,34 @@ def test_must_fix_4_blank_dates_and_blank_tx_fund(tmp_path: Path):
         assert len(win_errs) == 2
         assert any("NO-SVC" in e.message for e in win_errs)
         assert any(
-            "NO-PAID" in e.message and e.citation == "2 CFR 200.344(b)"
+            "NO-PAID" in e.message
+            and "is marked PAID but is missing a valid paid_date" in e.message
+            and e.citation == "2 CFR 200.344(b)"
             for e in win_errs
         )
+
+        # Unpaid tx without paid_date should state it is not yet paid, not missing data
+        conn.execute(
+            "UPDATE transactions SET status = 'PAY_BY_DEC29' "
+            "WHERE tx_id = 'NO-PAID'"
+        )
+        conn.commit()
+        res_unpaid = check_ledger(conn)
+        unpaid_win_errs = [
+            i
+            for i in _rule_items(res_unpaid, "ledger_window_compliance")
+            if i.level == "error" and "NO-PAID" in i.message
+        ]
+        assert len(unpaid_win_errs) == 1
+        assert "Not yet paid:" in unpaid_win_errs[0].message
+        assert "status 'PAY_BY_DEC29'" in unpaid_win_errs[0].message
+        assert "must be disbursed by grant" in unpaid_win_errs[0].message
+        assert "missing a valid paid_date" not in unpaid_win_errs[0].message
+
+        conn.execute(
+            "UPDATE transactions SET status = 'PAID' WHERE tx_id = 'NO-PAID'"
+        )
+        conn.commit()
 
         fund_errs = [
             i

@@ -1120,6 +1120,7 @@ def _check_window_compliance(
             a.scenario,
             {win_exc_expr},
             t.payee,
+            t.status,
             t.service_date,
             t.paid_date,
             t.is_direct_cash,
@@ -1211,23 +1212,42 @@ def _check_window_compliance(
             liq_deadline = end + timedelta(days=liq_days)
             if paid is None:
                 level = "warning" if win_exc else "error"
+                status_raw = str(row["status"] or "").strip()
+                is_settled = status_raw.upper() in SETTLED_STATUSES
                 exc_note = (
                     f"window_exception: {win_exc}"
                     if win_exc
                     else "set window_exception for an authorized exception"
                 )
+                if is_settled:
+                    msg = (
+                        f"Allocation on direct-cash tx '{row['tx_id']}' "
+                        f"({row['payee']}) is marked {status_raw} but is "
+                        f"missing a valid paid_date; cannot verify grant "
+                        f"'{row['grant_id']}' liquidation deadline "
+                        f"{liq_deadline.isoformat()} "
+                        f"(end_date + {liq_days}d; {exc_note})."
+                    )
+                else:
+                    status_label = status_raw or "UNPAID"
+                    tail = (
+                        f" ({exc_note})."
+                        if win_exc
+                        else " — pay and record paid_date."
+                    )
+                    msg = (
+                        f"Not yet paid: tx '{row['tx_id']}' "
+                        f"({row['payee']}, status '{status_label}') must be "
+                        f"disbursed by grant '{row['grant_id']}' liquidation "
+                        f"deadline {liq_deadline.isoformat()} "
+                        f"(end_date + {liq_days}d){tail}"
+                    )
                 findings.append(
                     CheckItem(
                         level=level,
                         rule="ledger_window_compliance",
                         section=f"{row['grant_id']} ({row['scenario']})",
-                        message=(
-                            f"Allocation on direct-cash tx '{row['tx_id']}' "
-                            f"({row['payee']}) is missing a valid paid_date; "
-                            f"cannot verify grant '{row['grant_id']}' "
-                            f"liquidation deadline {liq_deadline.isoformat()} "
-                            f"(end_date + {liq_days}d; {exc_note})."
-                        ),
+                        message=msg,
                         citation="2 CFR 200.344(b)",
                     )
                 )
@@ -1579,11 +1599,11 @@ def _check_unpaid_allocations(
                     rule="ledger_unpaid_allocations",
                     section=f"{row['tx_id']} ({row['scenario']})",
                     message=(
-                        f"Allocated direct-cash tx '{row['tx_id']}' "
+                        f"Not yet paid: tx '{row['tx_id']}' "
                         f"({row['payee']}, {row['service_date']}, "
                         f"{format_dollars(alloc, currency=cur)}) in scenario "
                         f"'{row['scenario']}' has status '{row['status']}' "
-                        "(expected PAID/CLEARED/SETTLED)."
+                        "— must be disbursed before final closeout."
                     ),
                 )
             )
