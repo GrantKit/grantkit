@@ -11,6 +11,7 @@ import sqlite3
 from collections import defaultdict
 from datetime import date, timedelta
 from decimal import ROUND_HALF_UP, Decimal
+from fractions import Fraction
 from typing import Optional
 
 from ..core.checks import CheckItem, CheckResult
@@ -170,12 +171,14 @@ def _check_source_tieouts(conn: sqlite3.Connection) -> list[CheckItem]:
     sha_expr = "source_sha256" if has_sha else "'' AS source_sha256"
     path_expr = "source_path" if has_path else "'' AS source_path"
 
-    rows = conn.execute(f"""
+    rows = conn.execute(
+        f"""
         SELECT source_name, expected_cents, ingested_cents,
                diff_cents, row_count, status, {sha_expr}, {path_expr}
         FROM source_tieouts
         ORDER BY source_name
-        """).fetchall()
+        """
+    ).fetchall()
     errors: list[CheckItem] = []
     unverified_count = 0
     for row in rows:
@@ -472,12 +475,14 @@ def _check_excluded_tx_not_allocated(
 def _check_exclusion_chains(conn: sqlite3.Connection) -> list[CheckItem]:
     if not has_table(conn, "excluded_transactions"):
         return []
-    rows = conn.execute("""
+    rows = conn.execute(
+        """
         SELECT e1.tx_id, e1.duplicate_of
         FROM excluded_transactions e1
         JOIN excluded_transactions e2 ON e2.tx_id = e1.duplicate_of
         ORDER BY e1.tx_id
-        """).fetchall()
+        """
+    ).fetchall()
     return [
         CheckItem(
             level="error",
@@ -527,7 +532,8 @@ def _check_person_month_cap(
             ).fetchall()
         ]
 
-    payroll_rows = conn.execute(f"""
+    payroll_rows = conn.execute(
+        f"""
         SELECT payee, service_month, {cur_expr} AS currency, cost_cents
         FROM transactions
         WHERE lower(tx_type) IN ('payroll', 'payroll_w2', 'payroll_1099')
@@ -536,7 +542,8 @@ def _check_person_month_cap(
           AND service_month != ''
           {exclude_clause}
         ORDER BY payee, service_month, tx_id
-        """).fetchall()
+        """
+    ).fetchall()
 
     payroll_map: dict[tuple[str, str, str], int] = defaultdict(int)
     display_name: dict[str, str] = {}
@@ -653,13 +660,15 @@ def _check_person_month_cap(
 def _check_cross_currency_fte(
     conn: sqlite3.Connection, scenario: Optional[str]
 ) -> list[CheckItem]:
-    """Detect cross-currency / cross-entity payroll over-allocation (>100% FTE).
+    """Flag cross-currency / cross-entity payroll effort splits for audit review.
 
-    When the same normalized payee has allocated payroll in more than one
-    currency in the same ``service_month`` (e.g., USD on a US grant and GBP
-    on a UK grant), sums each currency's fractional share of monthly net
-    payroll. Emits an ``error`` if combined effort exceeds 100.00%, or a
-    ``warning`` when <= 100.00% so reviewers verify cross-entity timesheets.
+    When the same normalized payee has positive allocated payroll in more than
+    one currency in the same ``service_month`` (e.g., USD on a US grant and GBP
+    on a UK grant), sums each currency's exact rational share of monthly net
+    payroll. Emits an ``error`` if any currency has positive allocations
+    against non-positive net payroll, or a ``warning`` otherwise (escalating
+    with a double-charge confirmation prompt when the sum of per-payroll shares
+    exceeds 100.00%, since each entity payroll may represent a part-time role).
     """
     if not has_column(conn, "transactions", "currency"):
         return []
@@ -685,7 +694,8 @@ def _check_cross_currency_fte(
             ).fetchall()
         ]
 
-    payroll_rows = conn.execute(f"""
+    payroll_rows = conn.execute(
+        f"""
         SELECT payee, service_month,
                upper(COALESCE(NULLIF(trim(currency), ''), 'USD')) AS currency,
                cost_cents
@@ -695,7 +705,8 @@ def _check_cross_currency_fte(
           AND trim(payee) != ''
           AND service_month != ''
           {exclude_clause}
-        """).fetchall()
+        """
+    ).fetchall()
 
     payroll_map: dict[tuple[str, str, str], int] = defaultdict(int)
     display_name: dict[str, str] = {}
@@ -747,7 +758,7 @@ def _check_cross_currency_fte(
             if len(pos_curs) < 2:
                 continue
             payee_label = display_name.get(norm, norm)
-            total_frac = Decimal("0")
+            total_frac = Fraction(0)
             parts: list[str] = []
             invalid_denom = False
             for cur in sorted(pos_curs):
@@ -760,18 +771,25 @@ def _check_cross_currency_fte(
                         f"{format_dollars(net_c, currency=cur)}"
                     )
                 else:
-                    frac = Decimal(alloc_c) / Decimal(net_c)
+                    frac = Fraction(alloc_c, net_c)
                     total_frac += frac
-                    pct_cur = (frac * Decimal("100")).quantize(
-                        Decimal("0.01"), rounding=ROUND_HALF_UP
-                    )
+                    pct_cur = (
+                        Decimal(frac.numerator * 100)
+                        / Decimal(frac.denominator)
+                    ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
                     parts.append(
                         f"{cur} {pct_cur}% "
                         f"({format_dollars(alloc_c, currency=cur)}/"
                         f"{format_dollars(net_c, currency=cur)})"
                     )
-            combined_pct = (total_frac * Decimal("100")).quantize(
-                Decimal("0.01"), rounding=ROUND_HALF_UP
+            combined_pct = (
+                Decimal(total_frac.numerator * 100)
+                / Decimal(total_frac.denominator)
+            ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            combined_pct_str = (
+                ">100.00%"
+                if total_frac > 1 and combined_pct == Decimal("100.00")
+                else f"{combined_pct}%"
             )
             detail = "; ".join(parts)
             if invalid_denom:
@@ -788,7 +806,7 @@ def _check_cross_currency_fte(
                         citation="2 CFR 200.430(g)(1)(iii)",
                     )
                 )
-            elif total_frac > Decimal("1"):
+            elif total_frac > 1:
                 findings.append(
                     CheckItem(
                         level="warning",
@@ -797,10 +815,11 @@ def _check_cross_currency_fte(
                         message=(
                             f"{payee_label} in {month} (scenario '{scen}') "
                             f"splits effort across {len(pos_curs)} currencies "
-                            f"whose per-payroll shares sum to {combined_pct}% "
-                            f"({detail}); confirm each entity payroll is "
-                            "part-time so total cross-entity FTE <= 100.00% "
-                            "and costs are not double-charged across entities."
+                            f"whose per-payroll shares sum to "
+                            f"{combined_pct_str} ({detail}); confirm each "
+                            "entity payroll is part-time so total cross-entity "
+                            "FTE <= 100.00% and costs are not double-charged "
+                            "across entities."
                         ),
                         citation="2 CFR 200.430(g)(1)(iii)",
                     )
@@ -924,11 +943,13 @@ def _check_indirect_cap(
         if has_column(conn, "grants", "currency")
         else "'USD' AS currency"
     )
-    grants = conn.execute(f"""
+    grants = conn.execute(
+        f"""
         SELECT grant_id, name, indirect_rate_bps, {g_base_expr}, {g_cur_expr}
         FROM grants
         ORDER BY grant_id
-        """).fetchall()
+        """
+    ).fetchall()
 
     errors: list[CheckItem] = []
     for scen in scenarios:
@@ -1437,7 +1458,8 @@ def _check_cross_source_duplicates(
         if has_column(conn, "transactions", "currency")
         else "'USD'"
     )
-    rows = conn.execute(f"""
+    rows = conn.execute(
+        f"""
         SELECT tx_id, source, payee, service_date, paid_date, cost_cents,
                {tx_cur_expr} AS currency
         FROM transactions
@@ -1447,7 +1469,8 @@ def _check_cross_source_duplicates(
           AND (paid_date != '' OR service_date != '')
           {exclude_clause}
         ORDER BY COALESCE(NULLIF(paid_date, ''), service_date), source, tx_id
-        """).fetchall()
+        """
+    ).fetchall()
 
     buckets: dict[
         tuple[str, int, str],
@@ -1596,7 +1619,8 @@ def _check_budget_line_variance(
 ) -> list[CheckItem]:
     if not has_table(conn, "grant_budget_lines"):
         return []
-    declared = conn.execute("""
+    declared = conn.execute(
+        """
         SELECT
             gbl.grant_id,
             gbl.budget_line,
@@ -1606,7 +1630,8 @@ def _check_budget_line_variance(
         FROM grant_budget_lines gbl
         JOIN grants g ON g.grant_id = gbl.grant_id
         ORDER BY gbl.grant_id, gbl.budget_line
-        """).fetchall()
+        """
+    ).fetchall()
     if not declared:
         return []
 

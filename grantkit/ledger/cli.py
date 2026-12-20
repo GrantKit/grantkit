@@ -1067,14 +1067,8 @@ def ledger_export_beancount(
 
 
 @ledger_group.command("export-html")
-@click.argument("out_path", type=click.Path(path_type=Path))
-@click.option(
-    "--db",
-    "db_path",
-    required=True,
-    type=click.Path(exists=True, dir_okay=False, path_type=Path),
-    help="Path to the ledger SQLite database.",
-)
+@click.argument("out_path", type=click.Path(dir_okay=False, path_type=Path))
+@DB_OPTION
 @click.option(
     "--scenario",
     default=None,

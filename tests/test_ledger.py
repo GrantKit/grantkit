@@ -130,7 +130,8 @@ def test_legacy_qb_account_schema_supported(tmp_path: Path):
     db_path = tmp_path / "legacy.db"
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
-    conn.executescript("""
+    conn.executescript(
+        """
         CREATE TABLE grants (
             grant_id TEXT PRIMARY KEY,
             name TEXT NOT NULL,
@@ -194,7 +195,8 @@ def test_legacy_qb_account_schema_supported(tmp_path: Path):
         INSERT INTO allocations (tx_id, grant_id, scenario, budget_line, amount_cents, tier)
         VALUES ('TX-1', 'grant-legacy', 'default', 'Cloud', 250000, 'direct');
         INSERT INTO source_tieouts VALUES ('legacy_qbo', 250000, 250000, 0, 1, 'OK');
-        """)
+        """
+    )
     conn.commit()
     try:
         res = check_ledger(conn)
@@ -1750,7 +1752,8 @@ def test_minimal_legacy_schema_payroll_variants_and_exact_tie(tmp_path: Path):
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     try:
-        conn.executescript("""
+        conn.executescript(
+            """
             CREATE TABLE grants (
                 grant_id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
@@ -1797,7 +1800,8 @@ def test_minimal_legacy_schema_payroll_variants_and_exact_tie(tmp_path: Path):
                 row_count INTEGER NOT NULL,
                 status TEXT NOT NULL
             );
-            """)
+            """
+        )
         conn.execute(
             "INSERT INTO grants VALUES "
             "('g-min','Minimal Grant','Funder','main','2026-01-01',"
@@ -3011,8 +3015,8 @@ def test_opencollective_v2_multi_row_expense_empty_alloc_and_multiline_bc(
         conn.close()
 
 
-def test_cross_currency_fte_error_and_warning(tmp_path: Path) -> None:
-    """Same payee allocated in USD + GBP in one month enforces <=100% combined FTE."""
+def test_cross_currency_fte_warning_and_error(tmp_path: Path) -> None:
+    """Same payee allocated in USD + GBP flags warnings, >100.00% boundary, and <=0 net errors."""
     db_path = tmp_path / "xcur.db"
     conn = init_db(db_path)
     try:
@@ -3147,15 +3151,219 @@ def test_cross_currency_fte_error_and_warning(tmp_path: Path) -> None:
         assert len(xc_warn) == 1
         assert "90.00%" in xc_warn[0].message
 
-        # Multi-currency Beancount declares both USD & GBP and tags grants
+        # Multi-currency Beancount declares both USD & GBP and tags grants,
+        # while ignoring excluded duplicate currencies and stripping whitespace.
+        conn.execute(
+            """
+            INSERT INTO transactions (
+                tx_id, source, fund, period, service_date, service_month,
+                paid_date, status, tx_type, account, payee, description,
+                cost_cents, is_direct_cash, currency
+            ) VALUES
+                ('EXCL-EUR-1', 'xero', 'EU', '2026-Q3', '2026-09-15', '2026-09',
+                 '2026-09-15', 'PAID', 'expense', 'Cloud', 'Vendor', 'Dup',
+                 10000, 1, 'EUR'),
+                ('WS-CUR-1', 'qbo', 'US', '2026-Q3', '2026-09-20', '2026-09',
+                 '2026-09-20', 'PAID', 'expense', 'Cloud', 'Vendor', 'Spaces',
+                 2500, 1, '   ')
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO excluded_transactions (tx_id, duplicate_of, reason)
+            VALUES ('EXCL-EUR-1', 'US-PAY-1', 'Duplicate in EUR')
+            """
+        )
+        conn.commit()
         bc_path = export_beancount(
             conn, tmp_path / "multi.beancount", "ok_split"
         )
         bc_text = bc_path.read_text(encoding="utf-8")
         assert 'option "operating_currency" "USD"' in bc_text
         assert 'option "operating_currency" "GBP"' in bc_text
+        assert 'option "operating_currency" "EUR"' not in bc_text
+        assert "25.00 USD" in bc_text
         assert "#grant-us_grant" in bc_text
         assert "#grant-uk_grant" in bc_text
+
+        # Exact Fraction test: 1/11 + 10/11 == 1 (NOT >100%) and tiny >100% -> ">100.00%"
+        conn.executemany(
+            """
+            INSERT INTO transactions (
+                tx_id, source, fund, period, service_date, service_month,
+                paid_date, status, tx_type, account, payee, description,
+                cost_cents, is_direct_cash, currency
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    "US-FRAC",
+                    "rippling",
+                    "US",
+                    "2026-Q4",
+                    "2026-10-31",
+                    "2026-10",
+                    "2026-10-31",
+                    "PAID",
+                    "payroll_w2",
+                    "Salaries",
+                    "Bob Frac",
+                    "Oct US",
+                    110000,
+                    1,
+                    "USD",
+                ),
+                (
+                    "UK-FRAC",
+                    "xero",
+                    "UK",
+                    "2026-Q4",
+                    "2026-10-31",
+                    "2026-10",
+                    "2026-10-31",
+                    "PAID",
+                    "payroll_w2",
+                    "Salaries",
+                    "Bob Frac",
+                    "Oct UK",
+                    110000,
+                    1,
+                    "GBP",
+                ),
+                # Negative net payroll denominator triggers error branch
+                (
+                    "US-NEG-1",
+                    "rippling",
+                    "US",
+                    "2026-Q4",
+                    "2026-11-30",
+                    "2026-11",
+                    "2026-11-30",
+                    "PAID",
+                    "payroll_w2",
+                    "Salaries",
+                    "Carol Neg",
+                    "Nov US",
+                    100000,
+                    1,
+                    "USD",
+                ),
+                (
+                    "US-NEG-2",
+                    "rippling",
+                    "US",
+                    "2026-Q4",
+                    "2026-11-30",
+                    "2026-11",
+                    "2026-11-30",
+                    "PAID",
+                    "payroll_w2",
+                    "Salaries",
+                    "Carol Neg",
+                    "Nov US reversal",
+                    -100000,
+                    1,
+                    "USD",
+                ),
+                (
+                    "UK-NEG-1",
+                    "xero",
+                    "UK",
+                    "2026-Q4",
+                    "2026-11-30",
+                    "2026-11",
+                    "2026-11-30",
+                    "PAID",
+                    "payroll_w2",
+                    "Salaries",
+                    "Carol Neg",
+                    "Nov UK",
+                    100000,
+                    1,
+                    "GBP",
+                ),
+            ],
+        )
+        conn.commit()
+        import_allocations_data(
+            conn,
+            [
+                {
+                    "tx_id": "US-FRAC",
+                    "grant_id": "us_grant",
+                    "budget_line": "Personnel",
+                    "amount": "100.00",
+                },
+                {
+                    "tx_id": "UK-FRAC",
+                    "grant_id": "uk_grant",
+                    "budget_line": "Personnel",
+                    "amount": "1000.00",
+                },
+            ],
+            default_scenario="exact_one",
+        )
+        res_exact = check_ledger(conn, scenario="exact_one")
+        xc_exact = [
+            i for i in res_exact.items if i.rule == "ledger_cross_currency_fte"
+        ]
+        assert len(xc_exact) == 1
+        assert "double-charged" not in xc_exact[0].message
+        assert "100.00%" in xc_exact[0].message
+
+        import_allocations_data(
+            conn,
+            [
+                {
+                    "tx_id": "US-FRAC",
+                    "grant_id": "us_grant",
+                    "budget_line": "Personnel",
+                    "amount": "100.01",
+                },
+                {
+                    "tx_id": "UK-FRAC",
+                    "grant_id": "uk_grant",
+                    "budget_line": "Personnel",
+                    "amount": "1000.00",
+                },
+            ],
+            default_scenario="eps_over",
+        )
+        # Verify tiny excess above 100% triggers double-charged warning
+        res_eps = check_ledger(conn, scenario="eps_over")
+        xc_eps = [
+            i for i in res_eps.items if i.rule == "ledger_cross_currency_fte"
+        ]
+        assert len(xc_eps) == 1
+        assert "double-charged" in xc_eps[0].message
+
+        # Non-positive net payroll denominator emits error
+        import_allocations_data(
+            conn,
+            [
+                {
+                    "tx_id": "US-NEG-1",
+                    "grant_id": "us_grant",
+                    "budget_line": "Personnel",
+                    "amount": "500.00",
+                },
+                {
+                    "tx_id": "UK-NEG-1",
+                    "grant_id": "uk_grant",
+                    "budget_line": "Personnel",
+                    "amount": "500.00",
+                },
+            ],
+            default_scenario="neg_denom",
+        )
+        res_neg = check_ledger(conn, scenario="neg_denom")
+        xc_neg = [
+            i
+            for i in res_neg.items
+            if i.rule == "ledger_cross_currency_fte" and i.level == "error"
+        ]
+        assert len(xc_neg) == 1
+        assert "non-positive net payroll" in xc_neg[0].message
     finally:
         conn.close()
 
@@ -3227,11 +3435,45 @@ def test_export_html_viewer_and_cli(tmp_path: Path) -> None:
                     "PAID",
                     "payroll_w2",
                     "Salaries",
-                    "John Smith",
+                    'Acme "Labs" \'><img src=x onerror=alert(1)>',
                     "March UK salary",
                     500000,
                     1,
                     "GBP",
+                ),
+                (
+                    "IND-ALPHA",
+                    "auto_indirect",
+                    "US",
+                    "2026-Q1",
+                    "2026-03-31",
+                    "2026-03",
+                    "",
+                    "ACCRUED",
+                    "indirect",
+                    "Indirect",
+                    "Indirect Recovery",
+                    "10% de minimis",
+                    0,
+                    0,
+                    "USD",
+                ),
+                (
+                    "TX-REFUND",
+                    "qbo",
+                    "US",
+                    "2026-Q1",
+                    "",
+                    "2026-03",
+                    "2026-03-20",
+                    "PAID",
+                    "payroll_w2",
+                    "Taxes",
+                    "Jane Doe",
+                    "FUTA credit",
+                    -4200,
+                    1,
+                    "USD",
                 ),
             ],
         )
@@ -3247,13 +3489,26 @@ def test_export_html_viewer_and_cli(tmp_path: Path) -> None:
                     "note": "Test </script> escape",
                 },
                 {
+                    "tx_id": "IND-ALPHA",
+                    "grant_id": "alpha_us",
+                    "budget_line": "Indirect Costs",
+                    "amount": "600.00",
+                    "tier": "indirect",
+                },
+                {
+                    "tx_id": "TX-REFUND",
+                    "grant_id": "alpha_us",
+                    "budget_line": "Personnel",
+                    "amount": "-42.00",
+                },
+                {
                     "tx_id": "TX-UK-1",
                     "grant_id": "beta_uk",
                     "budget_line": "Personnel",
                     "amount": "5000.00",
                 },
             ],
-            default_scenario="base",
+            default_scenario="base'quote",
         )
 
         out_private = export_html(
@@ -3267,6 +3522,15 @@ def test_export_html_viewer_and_cli(tmp_path: Path) -> None:
         assert "<\\/script>" in html
         assert "alpha_us" in html and "beta_uk" in html
         assert "GBP" in html and "USD" in html
+        # No string interpolation in onclick handlers (numeric index handlers only)
+        assert "togglePayeeIdx(" in html
+        assert "setScenarioIdx(" in html
+        assert "toggleMonthIdx(" in html
+        assert "togglePayee('" not in html
+        assert "setScenario('" not in html
+        # Non-cash indirect row preserves is_direct_cash=0 and service_month
+        assert "isSettledRow(" in html
+        assert '"IND-ALPHA"' in html
     finally:
         conn.close()
 

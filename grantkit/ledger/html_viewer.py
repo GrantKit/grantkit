@@ -69,24 +69,26 @@ def _collect_viewer_payload(
         else "'USD'"
     )
 
-    grant_rows = conn.execute(f"""
+    grant_rows = conn.execute(
+        f"""
         SELECT grant_id, name, funder, fund, start_date, end_date,
                award_cents, indirect_rate_bps, {g_cur_expr} AS currency, status
         FROM grants
         ORDER BY currency, start_date, grant_id
-        """).fetchall()
+        """
+    ).fetchall()
     grants = [
         {
-            "grant_id": str(r["grant_id"]),
-            "name": str(r["name"]),
-            "funder": str(r["funder"]),
-            "fund": str(r["fund"]),
-            "start_date": str(r["start_date"]),
-            "end_date": str(r["end_date"]),
-            "award": round(int(r["award_cents"]) / 100.0, 2),
+            "grant_id": str(r["grant_id"] or ""),
+            "name": str(r["name"] or r["grant_id"] or ""),
+            "funder": str(r["funder"] or ""),
+            "fund": str(r["fund"] or ""),
+            "start_date": str(r["start_date"] or ""),
+            "end_date": str(r["end_date"] or ""),
+            "award": round(int(r["award_cents"] or 0) / 100.0, 2),
             "indirect_rate_bps": int(r["indirect_rate_bps"] or 0),
             "currency": str(r["currency"] or "USD").upper(),
-            "status": str(r["status"]),
+            "status": str(r["status"] or ""),
         }
         for r in grant_rows
     ]
@@ -104,35 +106,43 @@ def _collect_viewer_payload(
         if not scenarios:
             scenarios = ["default"]
 
-    tx_rows = conn.execute(f"""
+    tx_rows = conn.execute(
+        f"""
         SELECT tx_id, source, fund, service_date, service_month, paid_date,
                status, tx_type, {account_col} AS account, payee, description,
                cost_cents, is_direct_cash, {t_cur_expr} AS currency
         FROM transactions
         ORDER BY service_date, tx_id
-        """).fetchall()
+        """
+    ).fetchall()
 
     tx_by_id: dict[str, dict[str, Any]] = {}
     payee_canon: dict[str, str] = {}
     for r in tx_rows:
         tid = str(r["tx_id"])
-        if tid in excl_ids:
-            continue
+        svc_date = str(r["service_date"] or "")
+        paid_date = str(r["paid_date"] or "")
+        svc_month = (
+            str(r["service_month"] or "").strip()
+            or svc_date[:7]
+            or paid_date[:7]
+        )
         payee_disp = _canonical_payee_label(str(r["payee"] or ""), payee_canon)
         tx_by_id[tid] = {
             "tx_id": tid,
             "source": str(r["source"] or ""),
             "fund": str(r["fund"] or ""),
-            "service_date": str(r["service_date"] or ""),
-            "service_month": str(r["service_month"] or ""),
-            "paid_date": str(r["paid_date"] or ""),
-            "status": str(r["status"] or "PAID").upper(),
+            "service_date": svc_date,
+            "service_month": svc_month,
+            "paid_date": paid_date,
+            "status": str(r["status"] or "PAID").strip().upper(),
             "tx_type": str(r["tx_type"] or ""),
             "payee": payee_disp,
             "description": str(r["description"] or r["account"] or ""),
-            "cost_cents": int(r["cost_cents"]),
+            "cost_cents": int(r["cost_cents"] or 0),
             "is_direct_cash": int(r["is_direct_cash"] or 0) == 1,
             "currency": str(r["currency"] or "USD").upper(),
+            "excluded": tid in excl_ids,
         }
 
     payees: list[str] = []
@@ -195,13 +205,15 @@ def _collect_viewer_payload(
                     1 if is_ind else 0,
                     str(ar["rule_cite"] or ""),
                     str(ar["note"] or "")[:180],
+                    1 if tx["is_direct_cash"] else 0,
+                    tx["service_month"],
                 ]
             )
 
         unassigned_rows: list[list[Any]] = []
         unassigned_by_cur: dict[str, int] = defaultdict(int)
         for tid, tx in tx_by_id.items():
-            if not tx["is_direct_cash"]:
+            if tx["excluded"] or not tx["is_direct_cash"]:
                 continue
             rem_cents = tx["cost_cents"] - alloc_by_tx.get(tid, 0)
             if rem_cents == 0:
@@ -220,6 +232,7 @@ def _collect_viewer_payload(
                     round(tx["cost_cents"] / 100.0, 2),
                     round(rem_cents / 100.0, 2),
                     tx["description"][:140],
+                    tx["service_month"],
                 ]
             )
         unassigned_rows.sort(key=lambda r: -abs(float(r[9])))
@@ -250,14 +263,15 @@ def _collect_viewer_payload(
             },
         }
 
+    active_txs = [tx for tx in tx_by_id.values() if not tx["excluded"]]
     all_currencies: list[str] = sorted(
         {str(g["currency"]) for g in grants}
-        | {str(tx["currency"]) for tx in tx_by_id.values()}
+        | {str(tx["currency"]) for tx in active_txs}
         or {"USD"}
     )
     all_funds: list[str] = sorted(
         {str(g["fund"]) for g in grants if g["fund"]}
-        | {str(tx["fund"]) for tx in tx_by_id.values() if tx["fund"]}
+        | {str(tx["fund"]) for tx in active_txs if tx["fund"]}
     )
 
     return {
@@ -448,27 +462,38 @@ const state = {
   tab: 'timeline',
   grantIdx: null,
   month: null,
-  payee: null,
+  payeeIdx: null,
   unpaidOnly: false,
   search: '',
   sortCol: 'service_date',
-  sortDir: -1
+  sortDir: -1,
+  _months: []
 };
+const SETTLED = new Set(['PAID', 'CLEARED', 'SETTLED']);
 
 function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
+function isSettledRow(status, isDirectCash) {
+  return isDirectCash === 0 || SETTLED.has(status);
+}
+function defaultCur() {
+  if (state.currency !== 'ALL') return state.currency;
+  return LEDGER.currencies.length === 1 ? LEDGER.currencies[0] : 'USD';
+}
 function fmtMoney(n, cur) {
   const c = (cur || 'USD').toUpperCase();
   const sym = SYM[c] || (c + ' ');
-  const sign = n < 0 ? '-' : '';
-  return sign + sym + Math.abs(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const val = Math.abs(n) < 0.005 ? 0 : n;
+  const sign = val < 0 ? '-' : '';
+  return sign + sym + Math.abs(val).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
 function fmtShort(n, cur) {
   const c = (cur || 'USD').toUpperCase();
   const sym = SYM[c] || (c + ' ');
-  const sign = n < 0 ? '-' : '';
-  const a = Math.abs(n);
+  const val = Math.abs(n) < 0.005 ? 0 : n;
+  const sign = val < 0 ? '-' : '';
+  const a = Math.abs(val);
   return sign + sym + (a >= 1000 ? (a/1000).toFixed(1) + 'k' : a.toFixed(0));
 }
 function gColor(i) { return COLORS[i % COLORS.length]; }
@@ -477,13 +502,26 @@ function toggleTheme() {
   const next = cur === 'dark' ? 'light' : 'dark';
   document.documentElement.setAttribute('data-theme', next);
 }
-function setScenario(s) { state.scenario = s; render(); }
-function setCurrency(c) { state.currency = c; state.grantIdx = null; render(); }
-function setFund(f) { state.fund = f; state.grantIdx = null; render(); }
+function setScenarioIdx(idx) {
+  if (idx >= 0 && idx < LEDGER.scenarios.length) { state.scenario = LEDGER.scenarios[idx]; render(); }
+}
+function setCurrencyIdx(idx) {
+  const opts = ['ALL', ...LEDGER.currencies];
+  if (idx >= 0 && idx < opts.length) { state.currency = opts[idx]; state.grantIdx = null; render(); }
+}
+function setFundIdx(idx) {
+  const opts = ['ALL', ...LEDGER.funds];
+  if (idx >= 0 && idx < opts.length) { state.fund = opts[idx]; state.grantIdx = null; render(); }
+}
 function setTab(t) { state.tab = t; render(); }
 function toggleGrant(i) { state.grantIdx = state.grantIdx === i ? null : i; render(); }
-function toggleMonth(m) { state.month = state.month === m ? null : m; render(); }
-function togglePayee(p) { state.payee = state.payee === p ? null : p; render(); }
+function toggleMonthIdx(idx) {
+  const m = state._months[idx];
+  if (m) { state.month = state.month === m ? null : m; render(); }
+}
+function clearMonth() { state.month = null; render(); }
+function togglePayeeIdx(pidx) { state.payeeIdx = state.payeeIdx === pidx ? null : pidx; render(); }
+function clearPayee() { state.payeeIdx = null; render(); }
 function toggleUnpaid() { state.unpaidOnly = !state.unpaidOnly; render(); }
 function setSearch(v) { state.search = v; render(); }
 function setSort(c) {
@@ -492,7 +530,7 @@ function setSort(c) {
   render();
 }
 function resetFilters() {
-  state.grantIdx = null; state.month = null; state.payee = null;
+  state.grantIdx = null; state.month = null; state.payeeIdx = null;
   state.unpaidOnly = false; state.search = '';
   if (LEDGER.currencies.length > 1) state.currency = 'ALL';
   state.fund = 'ALL';
@@ -503,11 +541,13 @@ function resetFilters() {
 function getRows() {
   const sc = LEDGER.data[state.scenario] || { allocs: [] };
   return sc.allocs.map(r => ({
-    tx_id: r[0], service_date: r[1], month: (r[1] || '').slice(0, 7),
+    tx_id: r[0], service_date: r[1],
+    month: r[15] || (r[1] || '').slice(0, 7) || (r[2] || '').slice(0, 7),
     paid_date: r[2], status: r[3], currency: r[4], fund: r[5],
-    payee: LEDGER.payees[r[6]], grant_idx: r[7], grant_id: LEDGER.grants[r[7]].grant_id,
+    payee_idx: r[6], payee: LEDGER.payees[r[6]], grant_idx: r[7], grant_id: LEDGER.grants[r[7]].grant_id,
     line: LEDGER.lines[r[8]], tx_amt: r[9], alloc_amt: r[10],
-    is_ind: r[11] === 1, rule_cite: r[12], note: r[13]
+    is_ind: r[11] === 1, rule_cite: r[12], note: r[13],
+    is_direct_cash: r[14] === 0 ? 0 : 1
   }));
 }
 
@@ -518,12 +558,29 @@ function filterRows(rows, ignoreMonth) {
     if (state.fund !== 'ALL' && r.fund !== state.fund) return false;
     if (state.grantIdx !== null && r.grant_idx !== state.grantIdx) return false;
     if (!ignoreMonth && state.month && r.month !== state.month) return false;
-    if (state.payee && r.payee !== state.payee) return false;
-    if (state.unpaidOnly && (r.status === 'PAID' || r.status === 'CLEARED' || r.status === 'SETTLED')) return false;
+    if (state.payeeIdx !== null && r.payee_idx !== state.payeeIdx) return false;
+    if (state.unpaidOnly && isSettledRow(r.status, r.is_direct_cash)) return false;
     if (q) {
       const hay = (r.tx_id + ' ' + r.payee + ' ' + r.grant_id + ' ' + r.line + ' ' + r.note).toLowerCase();
       if (!hay.includes(q)) return false;
     }
+    return true;
+  });
+}
+
+function filterUnassignedRows(rows, curOverride) {
+  const q = state.search.trim().toLowerCase();
+  return rows.filter(u => {
+    if (curOverride) {
+      if (u[4] !== curOverride) return false;
+    } else if (state.currency !== 'ALL' && u[4] !== state.currency) return false;
+    if (state.fund !== 'ALL' && u[5] !== state.fund) return false;
+    const m = u[11] || (u[1] || '').slice(0, 7) || (u[2] || '').slice(0, 7);
+    if (state.month && m !== state.month) return false;
+    if (state.payeeIdx !== null && u[6] !== state.payeeIdx) return false;
+    if (state.unpaidOnly && SETTLED.has(u[3])) return false;
+    const pn = LEDGER.payees[u[6]];
+    if (q && !(u[0] + ' ' + pn + ' ' + u[7] + ' ' + u[10]).toLowerCase().includes(q)) return false;
     return true;
   });
 }
@@ -533,30 +590,47 @@ function renderCards(allRows) {
   const unpaid = LEDGER.grants.map(() => 0);
   for (const r of allRows) {
     totals[r.grant_idx] += r.alloc_amt;
-    if (r.status !== 'PAID' && r.status !== 'CLEARED' && r.status !== 'SETTLED') unpaid[r.grant_idx] += r.alloc_amt;
+    if (!isSettledRow(r.status, r.is_direct_cash)) unpaid[r.grant_idx] += r.alloc_amt;
   }
   const visible = LEDGER.grants
     .map((g, i) => ({ g, i, alloc: totals[i], unp: unpaid[i] }))
     .filter(x => (state.currency === 'ALL' || x.g.currency === state.currency) && (state.fund === 'ALL' || x.g.fund === state.fund));
 
   document.getElementById('grant-cards').innerHTML = visible.map(({ g, i, alloc, unp }) => {
-    const pct = g.award > 0 ? Math.min(100, (alloc / g.award) * 100) : 0;
-    const rem = Math.max(0, g.award - alloc);
+    const rawPct = g.award > 0 ? (alloc / g.award) * 100 : (alloc >= 0.005 ? 100 : 0);
+    const barW = Math.max(0, Math.min(100, rawPct));
+    const isOver = g.award > 0 && (alloc - g.award) >= 0.005;
+    const rem = g.award - alloc;
+    const hasUnp = Math.abs(unp) >= 0.005;
     const active = state.grantIdx === i ? 'active' : '';
-    const pctColor = pct >= 99.9 ? 'var(--success)' : (pct > 0 ? 'var(--warning)' : 'var(--muted)');
+    const pctColor = isOver ? 'var(--error)' : (rawPct >= 99.9 ? 'var(--success)' : (rawPct > 0 ? 'var(--warning)' : 'var(--muted)'));
+    const barColor = isOver ? 'var(--error)' : gColor(i);
+    let footRight = '';
+    let footColor = 'var(--muted)';
+    if (isOver) {
+      footColor = 'var(--error)';
+      footRight = fmtShort(alloc - g.award, g.currency) + ' over' + (hasUnp ? ' · ' + fmtShort(unp, g.currency) + ' unpaid' : '');
+    } else if (hasUnp) {
+      footColor = 'var(--warning)';
+      footRight = fmtShort(unp, g.currency) + ' unpaid';
+    } else if (rem >= 0.005) {
+      footRight = fmtShort(rem, g.currency) + ' left';
+    } else {
+      footRight = fmtShort(0, g.currency) + ' left';
+    }
     return `<button class="card ${active}" onclick="toggleGrant(${i})">
       <div class="card-top">
         <span style="display:flex;align-items:center;gap:7px;min-width:0;">
           <span class="dot" style="background:${gColor(i)}"></span>
           <strong style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(g.name)}</strong>
         </span>
-        <span class="mono" style="color:${pctColor};font-weight:650;">${pct.toFixed(1)}%</span>
+        <span class="mono" style="color:${pctColor};font-weight:650;">${rawPct.toFixed(1)}%</span>
       </div>
       <div class="big mono">${fmtMoney(alloc, g.currency)} <span style="font-size:12px;font-weight:400;color:var(--muted);">/ ${fmtShort(g.award, g.currency)}</span></div>
-      <div class="bar-bg"><div class="bar-fg" style="width:${pct}%;background:${gColor(i)}"></div></div>
+      <div class="bar-bg"><div class="bar-fg" style="width:${barW}%;background:${barColor}"></div></div>
       <div class="card-foot">
         <span>${esc(g.fund)} · ${esc(g.start_date.slice(0,7))} &rarr; ${esc(g.end_date.slice(0,7))}</span>
-        <span class="mono" style="color:${unp > 0 ? 'var(--warning)' : 'var(--muted)'}">${unp > 0 ? fmtShort(unp, g.currency) + ' unpaid' : (rem > 0.01 ? fmtShort(rem, g.currency) + ' left' : '$0 left'.replace('$', SYM[g.currency] || (g.currency+' ')))}</span>
+        <span class="mono" style="color:${footColor}">${esc(footRight)}</span>
       </div>
     </button>`;
   }).join('');
@@ -565,6 +639,9 @@ function renderCards(allRows) {
 function renderTimeline(allRows, filtered) {
   const base = filterRows(allRows, true);
   const currenciesPresent = [...new Set(base.map(r => r.currency))].sort();
+  state._months = [...new Set(base.map(r => r.month))].filter(Boolean).sort();
+  const monthIdxMap = {};
+  state._months.forEach((m, idx) => { monthIdxMap[m] = idx; });
   if (!currenciesPresent.length) {
     return '<h2>Monthly Grant Allocations</h2><p class="sub">No allocated transactions match the active filters.</p>';
   }
@@ -573,8 +650,8 @@ function renderTimeline(allRows, filtered) {
     const months = [...new Set(cRows.map(r => r.month))].filter(Boolean).sort();
     const map = {};
     for (const m of months) map[m] = LEDGER.grants.map(() => 0);
-    for (const r of cRows) if (r.alloc_amt > 0 && r.month) map[r.month][r.grant_idx] += r.alloc_amt;
-    const maxVal = Math.max(100, ...months.map(m => map[m].reduce((a, b) => a + b, 0)));
+    for (const r of cRows) if (r.month && Math.abs(r.alloc_amt) >= 0.005) map[r.month][r.grant_idx] += r.alloc_amt;
+    const maxVal = Math.max(100, ...months.map(m => map[m].reduce((a, b) => a + Math.max(0, b), 0)));
     const W = Math.max(720, months.length * 36 + 80), H = 250, pL = 66, pR = 16, pT = 18, pB = 46;
     const plotW = W - pL - pR, plotH = H - pT - pB;
     const step = plotW / Math.max(1, months.length), barW = Math.max(14, step - 8);
@@ -586,22 +663,30 @@ function renderTimeline(allRows, filtered) {
     }).join('');
 
     const bars = months.map((m, mi) => {
+      const mIdx = monthIdxMap[m];
       const x = pL + mi * step + (step - barW) / 2;
       const tot = map[m].reduce((a, b) => a + b, 0);
+      const posSum = map[m].reduce((a, b) => a + Math.max(0, b), 0);
       const sel = state.month === m;
+      const escM = esc(m);
       let y = pT + plotH;
-      const segs = map[m].map((v, gi) => {
-        if (v <= 0) return '';
+      let segs = map[m].map((v, gi) => {
+        if (v < 0.005) return '';
         const h = (v / maxVal) * plotH;
         y -= h;
         return `<rect x="${x}" y="${y}" width="${barW}" height="${Math.max(1, h)}" fill="${gColor(gi)}" opacity="${state.month && !sel ? 0.35 : 0.92}" rx="1.5">
-          <title>${m} · ${esc(LEDGER.grants[gi].name)}: ${fmtMoney(v, cur)} (month ${fmtMoney(tot, cur)})</title>
+          <title>${escM} · ${esc(LEDGER.grants[gi].name)}: ${esc(fmtMoney(v, cur))} (month net ${esc(fmtMoney(tot, cur))})</title>
         </rect>`;
       }).join('');
-      return `<g class="clickable" onclick="toggleMonth('${m}')">
-        <rect x="${x-3}" y="${pT}" width="${barW+6}" height="${plotH}" fill="${sel ? 'var(--accent)' : 'transparent'}" opacity="${sel ? 0.5 : 0}" rx="4"><title>${m}: ${fmtMoney(tot, cur)}</title></rect>
+      if (posSum < 0.005 && tot <= -0.005) {
+        segs = `<rect x="${x}" y="${pT + plotH - 4}" width="${barW}" height="4" fill="var(--error)" opacity="${state.month && !sel ? 0.35 : 0.9}" rx="1.5">
+          <title>${escM}: net credit ${esc(fmtMoney(tot, cur))}</title>
+        </rect>`;
+      }
+      return `<g class="clickable" onclick="toggleMonthIdx(${mIdx})">
+        <rect x="${x-3}" y="${pT}" width="${barW+6}" height="${plotH}" fill="${sel ? 'var(--accent)' : 'transparent'}" opacity="${sel ? 0.5 : 0}" rx="4"><title>${escM}: ${esc(fmtMoney(tot, cur))}</title></rect>
         ${segs}
-        <text x="${x+barW/2}" y="${H-12}" text-anchor="middle" font-size="12" fill="${sel ? 'var(--fg)' : 'var(--muted)'}" font-weight="${sel ? 650 : 400}" transform="rotate(-35 ${x+barW/2} ${H-12})">${m.slice(2)}</text>
+        <text x="${x+barW/2}" y="${H-12}" text-anchor="middle" font-size="12" fill="${sel ? 'var(--fg)' : 'var(--muted)'}" font-weight="${sel ? 650 : 400}" transform="rotate(-35 ${x+barW/2} ${H-12})">${esc(m.slice(2))}</text>
       </g>`;
     }).join('');
 
@@ -622,37 +707,36 @@ function renderPayees(filtered) {
   return currencies.map(cur => {
     const cGrants = LEDGER.grants.map((g, i) => ({ g, i })).filter(x => x.g.currency === cur && filtered.some(r => r.grant_idx === x.i));
     const unMap = {};
-    for (const u of sc.unassigned) {
-      if (u[4] === cur) {
-        const pn = LEDGER.payees[u[6]];
-        unMap[pn] = (unMap[pn] || 0) + u[9];
-      }
+    for (const u of filterUnassignedRows(sc.unassigned, cur)) {
+      unMap[u[6]] = (unMap[u[6]] || 0) + u[9];
     }
     const map = {};
     for (const r of filtered) {
       if (r.currency !== cur) continue;
-      if (!map[r.payee]) map[r.payee] = { payee: r.payee, byG: {}, tot: 0, cnt: 0 };
-      map[r.payee].byG[r.grant_idx] = (map[r.payee].byG[r.grant_idx] || 0) + r.alloc_amt;
-      map[r.payee].tot += r.alloc_amt;
-      map[r.payee].cnt += 1;
+      if (!map[r.payee_idx]) map[r.payee_idx] = { pidx: r.payee_idx, payee: r.payee, byG: {}, tot: 0, cnt: 0 };
+      map[r.payee_idx].byG[r.grant_idx] = (map[r.payee_idx].byG[r.grant_idx] || 0) + r.alloc_amt;
+      map[r.payee_idx].tot += r.alloc_amt;
+      map[r.payee_idx].cnt += 1;
     }
     const list = Object.values(map).sort((a, b) => b.tot - a.tot);
-    const maxTot = Math.max(1, ...list.map(x => x.tot));
+    const maxTot = Math.max(1, ...list.map(x => Math.max(0, x.tot)));
     const headCols = cGrants.map(x => `<th class="num">${esc(x.g.grant_id)}</th>`).join('');
     const body = list.map(x => {
       const segs = cGrants.map(({ i }) => {
         const v = x.byG[i] || 0;
-        return v > 0 ? `<div style="width:${(v/maxTot)*100}%;background:${gColor(i)}" title="${esc(LEDGER.grants[i].name)}: ${fmtMoney(v, cur)}"></div>` : '';
+        return v >= 0.005 ? `<div style="width:${(v/maxTot)*100}%;background:${gColor(i)}" title="${esc(LEDGER.grants[i].name)}: ${esc(fmtMoney(v, cur))}"></div>` : '';
       }).join('');
-      const cols = cGrants.map(({ i }) => `<td class="num mono">${x.byG[i] ? fmtMoney(x.byG[i], cur) : '—'}</td>`).join('');
-      const un = unMap[x.payee] || 0;
-      const safeP = x.payee.replace(/\\\\/g, '\\\\\\\\').replace(/'/g, "\\\\'");
-      return `<tr class="clickable" onclick="togglePayee('${safeP}')">
+      const cols = cGrants.map(({ i }) => {
+        const v = x.byG[i] || 0;
+        return `<td class="num mono">${Math.abs(v) >= 0.005 ? fmtMoney(v, cur) : '—'}</td>`;
+      }).join('');
+      const un = unMap[x.pidx] || 0;
+      return `<tr class="clickable" onclick="togglePayeeIdx(${x.pidx})">
         <td><strong>${esc(x.payee)}</strong> <span style="color:var(--muted)">(${x.cnt})</span></td>
         <td><div class="stack-bar">${segs}</div></td>
         ${cols}
         <td class="num mono"><strong>${fmtMoney(x.tot, cur)}</strong></td>
-        <td class="num mono" style="color:var(--muted)">${Math.abs(un) >= 0.01 ? fmtMoney(un, cur) : '—'}</td>
+        <td class="num mono" style="color:var(--muted)">${Math.abs(un) >= 0.005 ? fmtMoney(un, cur) : '—'}</td>
       </tr>`;
     }).join('');
     return `<div style="margin-bottom:20px;">
@@ -671,20 +755,23 @@ function renderLines(filtered) {
   for (const r of filtered) {
     const k = r.grant_idx + '|' + r.line;
     if (!map[k]) map[k] = { gi: r.grant_idx, cur: r.currency, line: r.line, paid: 0, unpaid: 0, cnt: 0 };
-    if (r.status === 'PAID' || r.status === 'CLEARED' || r.status === 'SETTLED') map[k].paid += r.alloc_amt;
+    if (isSettledRow(r.status, r.is_direct_cash)) map[k].paid += r.alloc_amt;
     else map[k].unpaid += r.alloc_amt;
     map[k].cnt += 1;
   }
   const list = Object.values(map).sort((a, b) => a.gi - b.gi || (b.paid + b.unpaid) - (a.paid + a.unpaid));
-  const body = list.map(x => `<tr>
-    <td style="white-space:nowrap;"><span class="dot" style="background:${gColor(x.gi)};margin-right:6px;"></span>${esc(LEDGER.grants[x.gi].grant_id)}</td>
-    <td>${esc(x.line)} <span style="color:var(--muted)">(${x.cnt})</span></td>
-    <td class="num mono">${fmtMoney(x.paid, x.cur)}</td>
-    <td class="num mono" style="color:${x.unpaid > 0 ? 'var(--warning)' : 'var(--muted)'}">${x.unpaid > 0 ? fmtMoney(x.unpaid, x.cur) : '—'}</td>
-    <td class="num mono"><strong>${fmtMoney(x.paid + x.unpaid, x.cur)}</strong></td>
-  </tr>`).join('');
+  const body = list.map(x => {
+    const hasUnp = Math.abs(x.unpaid) >= 0.005;
+    return `<tr>
+      <td style="white-space:nowrap;"><span class="dot" style="background:${gColor(x.gi)};margin-right:6px;"></span>${esc(LEDGER.grants[x.gi].grant_id)}</td>
+      <td>${esc(x.line)} <span style="color:var(--muted)">(${x.cnt})</span></td>
+      <td class="num mono">${fmtMoney(x.paid, x.cur)}</td>
+      <td class="num mono" style="color:${hasUnp ? 'var(--warning)' : 'var(--muted)'}">${hasUnp ? fmtMoney(x.unpaid, x.cur) : '—'}</td>
+      <td class="num mono"><strong>${fmtMoney(x.paid + x.unpaid, x.cur)}</strong></td>
+    </tr>`;
+  }).join('');
   return `<h2>Budget Lines by Grant</h2><div class="sub">${list.length} lines</div>
-    <table style="margin-top:8px;"><thead><tr><th>Grant</th><th>Budget Line</th><th class="num">Paid</th><th class="num">Unpaid / Draft</th><th class="num">Total</th></tr></thead>
+    <table style="margin-top:8px;"><thead><tr><th>Grant</th><th>Budget Line</th><th class="num">Paid / Settled</th><th class="num">Unpaid / Draft</th><th class="num">Total</th></tr></thead>
     <tbody>${body || '<tr><td colspan="5" style="text-align:center;color:var(--muted);padding:18px;">No matching lines</td></tr>'}</tbody></table>`;
 }
 
@@ -698,15 +785,15 @@ function renderTxs(filtered, limit) {
   const arr = c => state.sortCol === c ? (state.sortDir > 0 ? ' ▲' : ' ▼') : '';
   const totalsByCur = {};
   for (const r of filtered) totalsByCur[r.currency] = (totalsByCur[r.currency] || 0) + r.alloc_amt;
-  const totStr = Object.entries(totalsByCur).map(([c, v]) => fmtMoney(v, c)).join(' + ') || '$0.00';
+  const totStr = Object.entries(totalsByCur).map(([c, v]) => fmtMoney(v, c)).join(' + ') || fmtMoney(0, defaultCur());
 
   const body = shown.map(r => {
-    const pct = r.tx_amt ? Math.round((r.alloc_amt / r.tx_amt) * 100) : 100;
-    const isPaid = r.status === 'PAID' || r.status === 'CLEARED' || r.status === 'SETTLED';
+    const pct = Math.abs(r.tx_amt) >= 0.005 ? Math.round((r.alloc_amt / r.tx_amt) * 100) : 100;
+    const isSettled = isSettledRow(r.status, r.is_direct_cash);
     return `<tr>
       <td class="mono" style="white-space:nowrap;">${esc(r.tx_id)}</td>
-      <td class="mono" style="white-space:nowrap;">${esc(r.service_date)}</td>
-      <td><span class="badge ${isPaid ? 'b-pass' : 'b-warn'}">${esc(r.status)}</span></td>
+      <td class="mono" style="white-space:nowrap;">${esc(r.service_date || r.month)}</td>
+      <td><span class="badge ${isSettled ? 'b-pass' : 'b-warn'}">${esc(r.status)}</span></td>
       <td style="white-space:nowrap;"><strong>${esc(r.payee)}</strong></td>
       <td style="white-space:nowrap;"><span class="dot" style="background:${gColor(r.grant_idx)};margin-right:5px;"></span>${esc(r.grant_id)}</td>
       <td style="max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(r.line)}">${esc(r.line)}</td>
@@ -735,22 +822,13 @@ function renderTxs(filtered, limit) {
 
 function renderUnassigned() {
   const sc = LEDGER.data[state.scenario] || { unassigned: [], unassigned_totals: {} };
-  const q = state.search.trim().toLowerCase();
-  const rows = sc.unassigned.filter(u => {
-    if (state.currency !== 'ALL' && u[4] !== state.currency) return false;
-    if (state.fund !== 'ALL' && u[5] !== state.fund) return false;
-    if (state.month && (u[1] || '').slice(0, 7) !== state.month) return false;
-    const pn = LEDGER.payees[u[6]];
-    if (state.payee && pn !== state.payee) return false;
-    if (q && !(u[0] + ' ' + pn + ' ' + u[7] + ' ' + u[10]).toLowerCase().includes(q)) return false;
-    return true;
-  });
+  const rows = filterUnassignedRows(sc.unassigned, null);
   const totByCur = {};
   for (const u of rows) totByCur[u[4]] = (totByCur[u[4]] || 0) + u[9];
-  const totStr = Object.entries(totByCur).map(([c, v]) => fmtMoney(v, c)).join(' + ') || '$0.00';
+  const totStr = Object.entries(totByCur).map(([c, v]) => fmtMoney(v, c)).join(' + ') || fmtMoney(0, defaultCur());
   const body = rows.slice(0, 250).map(u => `<tr>
     <td class="mono" style="white-space:nowrap;">${esc(u[0])}</td>
-    <td class="mono" style="white-space:nowrap;">${esc(u[1])}</td>
+    <td class="mono" style="white-space:nowrap;">${esc(u[1] || u[11])}</td>
     <td>${esc(u[5])}</td>
     <td><strong>${esc(LEDGER.payees[u[6]])}</strong></td>
     <td>${esc(u[7])}</td>
@@ -789,23 +867,23 @@ function renderChecks() {
 
 function render() {
   document.getElementById('page-title').textContent = LEDGER.title;
-  document.getElementById('scenario-seg').innerHTML = LEDGER.scenarios.map(s =>
-    `<button class="btn ${state.scenario === s ? 'active' : ''}" onclick="setScenario('${esc(s)}')">${esc(s)}</button>`
+  document.getElementById('scenario-seg').innerHTML = LEDGER.scenarios.map((s, idx) =>
+    `<button class="btn ${state.scenario === s ? 'active' : ''}" onclick="setScenarioIdx(${idx})">${esc(s)}</button>`
   ).join('');
 
   const curSeg = document.getElementById('currency-seg');
   if (LEDGER.currencies.length > 1) {
     curSeg.classList.remove('hidden');
-    curSeg.innerHTML = ['ALL', ...LEDGER.currencies].map(c =>
-      `<button class="btn ${state.currency === c ? 'active' : ''}" onclick="setCurrency('${esc(c)}')">${esc(c)}</button>`
+    curSeg.innerHTML = ['ALL', ...LEDGER.currencies].map((c, idx) =>
+      `<button class="btn ${state.currency === c ? 'active' : ''}" onclick="setCurrencyIdx(${idx})">${esc(c)}</button>`
     ).join('');
   } else curSeg.classList.add('hidden');
 
   const fundSeg = document.getElementById('fund-seg');
   if (LEDGER.funds.length > 1) {
     fundSeg.classList.remove('hidden');
-    fundSeg.innerHTML = ['ALL', ...LEDGER.funds].map(f =>
-      `<button class="btn ${state.fund === f ? 'active' : ''}" onclick="setFund('${esc(f)}')">${esc(f)}</button>`
+    fundSeg.innerHTML = ['ALL', ...LEDGER.funds].map((f, idx) =>
+      `<button class="btn ${state.fund === f ? 'active' : ''}" onclick="setFundIdx(${idx})">${esc(f)}</button>`
     ).join('');
   } else fundSeg.classList.add('hidden');
 
@@ -826,8 +904,8 @@ function render() {
 
   const chips = [];
   if (state.grantIdx !== null) chips.push(`<span class="chip">Grant: ${esc(LEDGER.grants[state.grantIdx].grant_id)} <button onclick="toggleGrant(${state.grantIdx})">&times;</button></span>`);
-  if (state.month) chips.push(`<span class="chip">Month: ${esc(state.month)} <button onclick="toggleMonth('${esc(state.month)}')">&times;</button></span>`);
-  if (state.payee) chips.push(`<span class="chip">Payee: ${esc(state.payee)} <button onclick="togglePayee('${state.payee.replace(/\\\\/g,'\\\\\\\\').replace(/'/g,"\\\\'")}')">&times;</button></span>`);
+  if (state.month) chips.push(`<span class="chip">Month: ${esc(state.month)} <button onclick="clearMonth()">&times;</button></span>`);
+  if (state.payeeIdx !== null) chips.push(`<span class="chip">Payee: ${esc(LEDGER.payees[state.payeeIdx])} <button onclick="clearPayee()">&times;</button></span>`);
   if (state.unpaidOnly) chips.push(`<span class="chip">Unpaid only <button onclick="toggleUnpaid()">&times;</button></span>`);
   document.getElementById('chips').innerHTML = chips.join('');
   const hasFilters = chips.length > 0 || state.search.trim().length > 0 || (LEDGER.currencies.length > 1 && state.currency !== 'ALL') || state.fund !== 'ALL';

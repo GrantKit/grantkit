@@ -93,13 +93,15 @@ def grant_burn_report(
         if has_column(conn, "grants", "currency")
         else "'USD' AS currency"
     )
-    grants = conn.execute(f"""
+    grants = conn.execute(
+        f"""
         SELECT grant_id, name, funder, fund, start_date, end_date,
                award_cents, indirect_rate_bps, {g_base_expr},
                status, {g_cur_expr}
         FROM grants
         ORDER BY grant_id
-        """).fetchall()
+        """
+    ).fetchall()
 
     ind_rows = conn.execute(
         """
@@ -852,13 +854,15 @@ def export_beancount(
         if has_column(conn, "transactions", "currency")
         else "'USD' AS currency"
     )
-    tx_rows = conn.execute(f"""
+    tx_rows = conn.execute(
+        f"""
         SELECT tx_id, source, fund, period, service_date, paid_date,
                status, tx_type, {account_col} AS account, payee,
                description, cost_cents, is_direct_cash, {tx_cur_expr}
         FROM transactions
         ORDER BY service_date, tx_id
-        """).fetchall()
+        """
+    ).fetchall()
 
     alloc_rows = conn.execute(
         """
@@ -874,16 +878,16 @@ def export_beancount(
     for arow in alloc_rows:
         allocs_by_tx[str(arow["tx_id"])].append(arow)
 
-    # Determine operating currencies (preserving first-seen order so single-currency
-    # journals remain identical while multi-currency journals declare all currencies).
-    currencies_seen: list[str] = []
-    for r in tx_rows:
-        c = str(r["currency"] or "").upper().strip()
-        if c and c not in currencies_seen:
-            currencies_seen.append(c)
-    operating_currencies = currencies_seen if currencies_seen else ["USD"]
-    operating_currency = operating_currencies[0]
+    # Track operating currencies strictly from emitted transactions (preserving
+    # first-seen order so single-currency journals remain unchanged while
+    # multi-currency journals declare every emitted currency without pollution
+    # from excluded duplicates or skipped zero-cost/income rows).
+    emitted_currencies: list[str] = []
     fallback_date = "2000-01-01"
+
+    def _record_currency(cur_code: str) -> None:
+        if cur_code not in emitted_currencies:
+            emitted_currencies.append(cur_code)
 
     accounts_used: set[str] = {checking_account}
     emitted_blocks: list[tuple[str, str, str]] = []
@@ -909,7 +913,7 @@ def export_beancount(
             )
             continue
 
-        cur = str(tx["currency"] or operating_currency).upper()
+        cur = str(tx["currency"] or "").strip().upper() or "USD"
         raw_svc = str(tx["service_date"] or "").strip()
         raw_paid = str(tx["paid_date"] or "").strip()
         tx_date = (raw_svc or raw_paid or fallback_date)[:10]
@@ -985,6 +989,7 @@ def export_beancount(
                 lines.append(
                     f"  {acct:<52} {cents_to_dollars(amt):>12} {cur}{suffix}"
                 )
+            _record_currency(cur)
             emitted_blocks.append((tx_date, tx_id, "\n".join(lines)))
         else:
             # Non-cash rows: indirect recovery vs non-cash direct accruals.
@@ -1022,6 +1027,7 @@ def export_beancount(
                             f"{cents_to_dollars(-amt):>12} {cur}"
                         ),
                     ]
+                    _record_currency(cur)
                     emitted_blocks.append((tx_date, tx_id, "\n".join(lines)))
             elif tx_type_lower not in ("income", "indirect") and (
                 cost_cents != 0
@@ -1042,9 +1048,13 @@ def export_beancount(
                         f"{cents_to_dollars(-cost_cents):>12} {cur}"
                     ),
                 ]
+                _record_currency(cur)
                 emitted_blocks.append((tx_date, tx_id, "\n".join(lines)))
 
     emitted_blocks.sort(key=lambda item: (item[0], item[1]))
+    operating_currencies = (
+        emitted_currencies if emitted_currencies else ["USD"]
+    )
     open_date = (
         min(item[0] for item in emitted_blocks)
         if emitted_blocks
