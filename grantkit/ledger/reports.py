@@ -52,6 +52,14 @@ def _beancount_segment(raw: str, default: str = "General") -> str:
     return seg
 
 
+def _beancount_tag(raw: str) -> str:
+    """Convert a grant_id into a valid Beancount tag (alnum, -, _, /, .)."""
+    cleaned = re.sub(r"[^A-Za-z0-9\-_/.]+", "-", (raw or "").strip()).strip(
+        "-"
+    )
+    return cleaned or "grant"
+
+
 def _bc_escape(raw: str) -> str:
     return (
         raw.replace("\\", "\\\\")
@@ -866,14 +874,16 @@ def export_beancount(
     for arow in alloc_rows:
         allocs_by_tx[str(arow["tx_id"])].append(arow)
 
-    # Determine operating currency; open_date is finalized from the minimum
-    # resolved tx_date across all emitted transactions so open directives
-    # always precede every posting (bean-check invariant).
-    currencies = [
-        str(r["currency"] or "USD").upper() for r in tx_rows if r["currency"]
-    ]
-    operating_currency = currencies[0] if currencies else "USD"
+    # Track operating currencies strictly from emitted transactions (preserving
+    # first-seen order so single-currency journals remain unchanged while
+    # multi-currency journals declare every emitted currency without pollution
+    # from excluded duplicates or skipped zero-cost/income rows).
+    emitted_currencies: list[str] = []
     fallback_date = "2000-01-01"
+
+    def _record_currency(cur_code: str) -> None:
+        if cur_code not in emitted_currencies:
+            emitted_currencies.append(cur_code)
 
     accounts_used: set[str] = {checking_account}
     emitted_blocks: list[tuple[str, str, str]] = []
@@ -899,7 +909,7 @@ def export_beancount(
             )
             continue
 
-        cur = str(tx["currency"] or operating_currency).upper()
+        cur = str(tx["currency"] or "").strip().upper() or "USD"
         raw_svc = str(tx["service_date"] or "").strip()
         raw_paid = str(tx["paid_date"] or "").strip()
         tx_date = (raw_svc or raw_paid or fallback_date)[:10]
@@ -955,8 +965,16 @@ def export_beancount(
                     f"Internal error: unbalanced posting for tx '{tx_id}'."
                 )
 
+            grant_tags = sorted(
+                {
+                    f"#grant-{_beancount_tag(str(a['grant_id']))}"
+                    for a in tx_allocs
+                    if int(a["amount_cents"]) != 0
+                }
+            )
+            tag_suffix = (" " + " ".join(grant_tags)) if grant_tags else ""
             lines = [
-                f'{tx_date} {flag} "{payee}" "{narration}"',
+                f'{tx_date} {flag} "{payee}" "{narration}"{tag_suffix}',
                 f'  tx_id: "{_bc_escape(tx_id)}"',
                 f'  source: "{_bc_escape(str(tx["source"] or ""))}"',
                 f'  fund: "{_bc_escape(str(tx["fund"] or ""))}"',
@@ -967,6 +985,7 @@ def export_beancount(
                 lines.append(
                     f"  {acct:<52} {cents_to_dollars(amt):>12} {cur}{suffix}"
                 )
+            _record_currency(cur)
             emitted_blocks.append((tx_date, tx_id, "\n".join(lines)))
         else:
             # Non-cash rows: indirect recovery vs non-cash direct accruals.
@@ -993,8 +1012,9 @@ def export_beancount(
                     )
                     accounts_used.add(exp_acct)
                     accounts_used.add(credit_acct)
+                    gtag = f"#grant-{_beancount_tag(str(arow['grant_id']))}"
                     lines = [
-                        f'{tx_date} * "{payee}" "{narration}"',
+                        f'{tx_date} * "{payee}" "{narration}" {gtag}',
                         f'  tx_id: "{_bc_escape(tx_id)}"',
                         f'  scenario: "{_bc_escape(scenario)}"',
                         f"  {exp_acct:<52} {cents_to_dollars(amt):>12} {cur}",
@@ -1003,6 +1023,7 @@ def export_beancount(
                             f"{cents_to_dollars(-amt):>12} {cur}"
                         ),
                     ]
+                    _record_currency(cur)
                     emitted_blocks.append((tx_date, tx_id, "\n".join(lines)))
             elif tx_type_lower not in ("income", "indirect") and (
                 cost_cents != 0
@@ -1023,9 +1044,13 @@ def export_beancount(
                         f"{cents_to_dollars(-cost_cents):>12} {cur}"
                     ),
                 ]
+                _record_currency(cur)
                 emitted_blocks.append((tx_date, tx_id, "\n".join(lines)))
 
     emitted_blocks.sort(key=lambda item: (item[0], item[1]))
+    operating_currencies = (
+        emitted_currencies if emitted_currencies else ["USD"]
+    )
     open_date = (
         min(item[0] for item in emitted_blocks)
         if emitted_blocks
@@ -1035,7 +1060,7 @@ def export_beancount(
 
     header_lines = [
         f'option "title" "{_bc_escape(title)}"',
-        f'option "operating_currency" "{operating_currency}"',
+        *[f'option "operating_currency" "{c}"' for c in operating_currencies],
         f"; Scenario: {_bc_escape(scenario)}",
         "",
     ]

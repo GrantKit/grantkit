@@ -17,6 +17,7 @@ from rich.text import Text
 
 from ..core.checks import CheckResult
 from .checks import check_ledger
+from .html_viewer import export_html
 from .importers import (
     VALID_PRESETS,
     build_ledger_from_yaml,
@@ -1060,6 +1061,60 @@ def ledger_export_beancount(
         _cell(
             f"Exported Beancount journal to {dest}{mode_note} "
             f"(scenario '{scenario}').",
+            style="green",
+        )
+    )
+
+
+@ledger_group.command("export-html")
+@click.argument("out_path", type=click.Path(dir_okay=False, path_type=Path))
+@DB_OPTION
+@click.option(
+    "--scenario",
+    default=None,
+    help="Export only a single scenario (default: all scenarios in DB).",
+)
+@click.option(
+    "--title",
+    default="Grant Allocation Explorer",
+    show_default=True,
+    help="HTML page title.",
+)
+@click.option(
+    "--private/--no-private",
+    default=True,
+    show_default=True,
+    help="Restrict exported file permissions to 0600.",
+)
+def ledger_export_html(
+    out_path: Path,
+    db_path: Path,
+    scenario: Optional[str],
+    title: str,
+    private: bool,
+) -> None:
+    """Export a zero-dependency interactive HTML grant expense explorer."""
+    try:
+        conn = open_db(db_path)
+        try:
+            dest = export_html(
+                conn,
+                out_path,
+                scenario=scenario,
+                title=title,
+                private=private,
+            )
+        finally:
+            conn.close()
+    except (LedgerError, OSError) as exc:
+        _fail_usage(exc)
+        return
+    mode_note = " (mode 0600)" if private else ""
+    scen_note = f"scenario '{scenario}'" if scenario else "all scenarios"
+    console.print(
+        _cell(
+            f"Exported interactive HTML grant explorer to {dest}{mode_note} "
+            f"({scen_note}).",
             style="green",
         )
     )
